@@ -3,7 +3,7 @@
 // checkpoints execute it and assert the terminal lifecycle.
 import assert from "node:assert/strict";
 import { execFile as callback } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -20,7 +20,10 @@ const ownedLabel = `com.porisrom.canonical-it=${runId}`;
 let prepared = false;
 
 const docker = (args, options = {}) => execFile("docker", args, { cwd: repo, windowsHide: true, maxBuffer: 1024 * 1024 * 8, ...options });
-const required = path => assert.ok(await import("node:fs/promises").then(({ access }) => access(resolve(repo, path))), `${path} is required`);
+const required = async path => {
+  try { await access(resolve(repo, path)); }
+  catch { assert.fail(`${path} is required`); }
+};
 
 try {
   // Refuse to run against an incidental project or host port. The eventual
