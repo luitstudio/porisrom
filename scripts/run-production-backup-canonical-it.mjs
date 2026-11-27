@@ -19,6 +19,20 @@ const envFile = join(root, "production.env");
 const ownedLabel = `com.porisrom.canonical-it=${runId}`;
 let prepared = false;
 
+// Runtime checkpoint topology.  All values are per-run and are deliberately
+// passed through files/environment rather than committed secrets.
+const runtime = {
+  postgresImage: "postgres:18.2-bookworm",
+  captureScript: resolve(repo, "deploy/backup/porisrom-backup.sh"),
+  coordinatorScript: resolve(repo, "deploy/backup/porisrom-backup-coordinator.sh"),
+  roleBootstrap: resolve(repo, "deploy/migration-role-shell-bootstrap.sql"),
+  roleProvisioning: resolve(repo, "deploy/backup-admission-role-provision.sql"),
+  candidateRoot: "/opt/porisrom/backups/candidates",
+  ageRecipientFile: join(root, "age-recipient.txt"),
+  pkiRoot: join(root, "pki"),
+  diagnostics: join(root, "diagnostics"),
+};
+
 const docker = (args, options = {}) => execFile("docker", args, { cwd: repo, windowsHide: true, maxBuffer: 1024 * 1024 * 8, ...options });
 const required = async path => {
   try { await access(resolve(repo, path)); }
@@ -49,7 +63,7 @@ try {
   // checkpoint. Runtime setup adds real PKI, role provisioning and services.
   await docker(["compose", "--project-name", project, "--env-file", envFile, "--file", compose, "config", "--quiet"]);
   prepared = true;
-  console.log(JSON.stringify({ result: "prepared", runId, project, root, ownedLabel, runtimeExecuted: false }));
+  console.log(JSON.stringify({ result: "prepared", runId, project, root, ownedLabel, runtime, runtimeExecuted: false }));
 } finally {
   // No containers, volumes, or networks exist in checkpoint 1. Keep the
   // cleanup ownership proof explicit for the runtime checkpoint.
