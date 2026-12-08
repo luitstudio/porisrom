@@ -5,6 +5,7 @@ import { FreelancerSidebar } from "@/components/dashboard/freelancer/sidebar";
 import { MobileTabBar } from "@/components/dashboard/freelancer/mobile-tab-bar";
 import { CurrentUserGateUnavailableError } from "@/lib/bounded-current-user";
 import { getFreelancerDashboardGate } from "@/lib/freelancer-dashboard-user";
+import styles from "./freelancer-shell.module.css";
 
 export default async function FreelancerDashboardLayout({
   children,
@@ -26,9 +27,9 @@ export default async function FreelancerDashboardLayout({
   if (user.role === "client") redirect("/dashboard/client");
 
   return (
-    <div className="dark dashboard-theme freelancer-theme flex min-h-screen min-w-0 overflow-x-clip bg-background">
-      <FreelancerSidebar name={user.name} completionPercent={user.profileCompleteness} accessToken={accessToken} />
-      <div className="w-0 min-w-0 flex-1 pb-24 lg:pb-0">{children}</div>
+    <div className={`${styles.shell} flex min-h-screen min-w-0 overflow-x-clip`}>
+      <FreelancerSidebar name={user.name} email={user.email} completionPercent={user.profileCompleteness} accessToken={accessToken} />
+      <div className={`${styles.panel} w-0 flex-1 pb-24 lg:pb-0`}>{children}</div>
       <MobileTabBar accessToken={accessToken} />
     </div>
   );

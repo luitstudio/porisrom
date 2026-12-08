@@ -58,6 +58,20 @@ export class FreelancerProfileController {
     return this.freelancerProfileService.upsertOwn(user.userId, dto);
   }
 
+  @Patch("me/draft")
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles("freelancer")
+  saveDraft(@CurrentUser() user: CurrentUserPayload, @Body() dto: UpdateFreelancerProfileDto) {
+    return this.freelancerProfileService.saveDraft(user.userId, dto);
+  }
+
+  @Post("me/complete-onboarding")
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles("freelancer")
+  completeOnboarding(@CurrentUser() user: CurrentUserPayload) {
+    return this.freelancerProfileService.completeOnboarding(user.userId);
+  }
+
   @Post("me/identity-document")
   @StorageMutation()
   @UseGuards(JwtAuthGuard, RolesGuard)

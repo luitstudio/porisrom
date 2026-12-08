@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { Award, Briefcase, Camera, FileText, Languages, MapPin, Save } from "lucide-react";
+import { Award, Box, Camera, Layers, Languages, MapPin, Save, UserRound } from "lucide-react";
 
 import {
   updateFreelancerProfileAction,
@@ -28,6 +28,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { ASSAM_DISTRICTS } from "@/lib/assam-districts";
 import { EXPERIENCE_RANGES, LANGUAGES } from "@/lib/onboarding-data";
 import type { TaxonomyItem } from "@/lib/onboarding-types";
+import styles from "@/app/dashboard/freelancer/settings/settings.module.css";
 
 const LAUNCH_STATE = "Assam";
 const DARK_OVERLAY_THEME = "dark dashboard-theme freelancer-theme";
@@ -100,13 +101,13 @@ export function FreelancerProfileForm({ profile, categories, skills }: Freelance
   }
 
   return (
-    <main className="px-3 py-5 min-[375px]:px-4 sm:px-6 sm:py-7 lg:px-8 lg:py-8">
+    <main className={styles.page}>
       <div className="mx-auto max-w-6xl space-y-5 lg:space-y-6">
         <header className="flex flex-wrap items-end justify-between gap-4">
           <div>
             <div className="flex flex-wrap items-center gap-2.5">
-            <h1 className="font-display text-2xl font-semibold text-foreground sm:text-3xl">Profile settings</h1>
-              <Badge variant="secondary" className="capitalize">{profile.verificationStatus}</Badge>
+            <h1 className={styles.title}>Profile settings</h1>
+              <Badge variant="secondary" className={`${styles.status} ${profile.verificationStatus === "approved" ? styles.approved : profile.verificationStatus === "rejected" ? styles.rejected : styles.pending}`}>{profile.verificationStatus === "approved" ? "Approved" : profile.verificationStatus === "rejected" ? "Rejected" : profile.verificationStatus === "pending" ? "Under review" : profile.verificationStatus}</Badge>
               <Badge variant="outline" className="border-border bg-muted text-muted-foreground">Identity: {IDENTITY_DOCUMENT_LABELS[profile.identityDocumentReview.status]}</Badge>
             </div>
             <p className="mt-1.5 max-w-2xl text-sm text-muted-foreground">
@@ -116,19 +117,19 @@ export function FreelancerProfileForm({ profile, categories, skills }: Freelance
           <p className="text-sm text-muted-foreground">Identity document review: {IDENTITY_DOCUMENT_LABELS[profile.identityDocumentReview.status]}</p>
         </header>
 
-        <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
-          <BentoCard title="About" icon={FileText} span="2" className={settingsCard}>
+        <div className={styles.grid}>
+          <BentoCard title="About" icon={UserRound} span="2" className={`${settingsCard} ${styles.about}`}>
             <Label htmlFor="freelancer-bio">Professional summary</Label>
             <Textarea
               id="freelancer-bio"
-              placeholder="Tell clients about your experience and what makes you great to work with."
+              placeholder="Tell clients about your skills, experience, and the work you do..."
               rows={6}
               value={form.bio}
               onChange={(event) => patch({ bio: event.target.value })}
             />
           </BentoCard>
 
-          <BentoCard title="Profile photo" icon={Camera} className={settingsCard}>
+          <BentoCard title="Profile photo" icon={Camera} className={`${settingsCard} ${styles.photo}`}>
             <AvatarSelector
               value={photoFile}
               previewUrl={savedPhotoUrl}
@@ -139,7 +140,7 @@ export function FreelancerProfileForm({ profile, categories, skills }: Freelance
             />
           </BentoCard>
 
-          <BentoCard title="Experience" icon={Award} className={settingsCard}>
+          <BentoCard title="Experience" icon={Award} className={`${settingsCard} ${styles.experience}`}>
             <Label htmlFor="freelancer-experience">Total experience</Label>
             <Select value={form.experienceLevel} onValueChange={(value) => patch({ experienceLevel: value ?? "" })}>
               <SelectTrigger id="freelancer-experience" className="w-full"><SelectValue placeholder="Total experience" /></SelectTrigger>
@@ -151,7 +152,7 @@ export function FreelancerProfileForm({ profile, categories, skills }: Freelance
             </Select>
           </BentoCard>
 
-          <BentoCard title="Location" icon={MapPin} span="2" className={settingsCard}>
+          <BentoCard title="Location" icon={MapPin} span="2" className={`${settingsCard} ${styles.location}`}>
             <Label htmlFor="freelancer-address">City or street address</Label>
             <Input id="freelancer-address" placeholder="Street, city" value={form.address} onChange={(event) => patch({ address: event.target.value })} />
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -165,12 +166,12 @@ export function FreelancerProfileForm({ profile, categories, skills }: Freelance
             </div>
           </BentoCard>
 
-          <BentoCard title="Languages" icon={Languages} className={settingsCard}>
+          <BentoCard title="Languages" icon={Languages} className={`${settingsCard} ${styles.languages}`}>
             <p className="text-sm text-muted-foreground">Choose the languages you use with clients.</p>
             <MultiSelectTags options={languageOptions} selected={form.languages} onChange={(languages) => patch({ languages })} placeholder="Select languages" popoverContentClassName={DARK_OVERLAY_THEME} />
           </BentoCard>
 
-          <BentoCard title="Categories" icon={Briefcase} className={settingsCard}>
+          <BentoCard title="Categories" icon={Layers} className={`${settingsCard} ${styles.categories}`}>
             <p className="text-sm text-muted-foreground">The services you want clients to find.</p>
             <MultiSelectTags
               options={categories.map(({ id }) => id)}
@@ -182,7 +183,7 @@ export function FreelancerProfileForm({ profile, categories, skills }: Freelance
             />
           </BentoCard>
 
-          <BentoCard title="Skills" icon={Briefcase} span="2" className={settingsCard}>
+          <BentoCard title="Skills" icon={Box} span="2" className={`${settingsCard} ${styles.skills}`}>
             <p className="text-sm text-muted-foreground">Add the capabilities that support your selected categories.</p>
             <MultiSelectTags
               options={skills.map(({ id }) => id)}
@@ -195,7 +196,7 @@ export function FreelancerProfileForm({ profile, categories, skills }: Freelance
           </BentoCard>
         </div>
 
-        <Card className={settingsCard}>
+        <Card className={`${settingsCard} ${styles.saveRow}`}>
           <CardContent className="flex flex-wrap items-center justify-between gap-3">
             <p className="text-sm text-muted-foreground">Changes are visible to clients after you save.</p>
             <div className="flex flex-wrap items-center gap-3">

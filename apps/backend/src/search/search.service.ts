@@ -60,6 +60,7 @@ export class SearchService {
           ratingCount: true,
           user: { select: { name: true } },
           categories: { select: { category: { select: { id: true, name: true, slug: true } } } },
+          customProfessions: { select: { id: true, name: true } },
         },
         orderBy: [{ ratingAvg: "desc" }, { ratingCount: "desc" }, { id: "asc" }],
         skip: (page - 1) * pageSize,
@@ -145,6 +146,8 @@ export class SearchService {
           some: { skill: { name: { contains: keyword, mode: "insensitive" } } },
         },
       },
+      { customSkills: { some: { name: { contains: keyword, mode: "insensitive" } } } },
+      { customProfessions: { some: { name: { contains: keyword, mode: "insensitive" } } } },
     ];
   }
 

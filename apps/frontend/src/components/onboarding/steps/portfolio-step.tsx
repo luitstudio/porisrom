@@ -4,7 +4,6 @@ import * as React from "react";
 import { Link2, Plus, Sparkles, X } from "lucide-react";
 
 import { BentoCard } from "@/components/onboarding/bento-card";
-import { MultiSelectTags } from "@/components/onboarding/multi-select-tags";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import type { PortfolioData, TaxonomyItem } from "@/lib/onboarding-types";
@@ -20,19 +19,7 @@ export function PortfolioStep({
   value,
   onChange,
   onValidityChange,
-  skills,
 }: PortfolioStepProps) {
-  const skillById = new Map(skills.map((skill) => [skill.id, skill]));
-  const skillLabels = Object.fromEntries(skills.map((skill) => [skill.id, skill.name]));
-
-  function skillsForIds(ids: string[]) {
-    return ids.map((id) => {
-      const skill = skillById.get(id);
-      if (!skill) throw new Error("Selected skill is no longer available");
-      return skill;
-    });
-  }
-
   React.useEffect(() => {
     onValidityChange(value.skills.length > 0);
   }, [value.skills, onValidityChange]);
@@ -52,30 +39,12 @@ export function PortfolioStep({
   }
 
   return (
-    <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-      <BentoCard title="Portfolio links" icon={Link2} span="3">
-        <p className="text-sm text-muted-foreground">
-          Lead with your best work — clients judge a portfolio in seconds.
-        </p>
-        <p className="text-xs leading-5 text-muted-foreground">Share Google Drive, GitHub, Behance, YouTube, or another public URL. Portfolio files are not uploaded to Porisrom.</p>
-      </BentoCard>
+    <div className="grid grid-cols-1 gap-4 lg:grid-cols-3 [&_[data-slot=card]]:border [&_[data-slot=card]]:border-border [&_[data-slot=card]]:shadow-none">
 
       <BentoCard title="Skills showcase" icon={Sparkles} span="2">
-        <MultiSelectTags
-          options={skills.map((skill) => skill.id)}
-          selected={value.skills.map((skill) => skill.id)}
-          onChange={(ids) =>
-            onChange({
-              ...value,
-              skills: skillsForIds(ids),
-            })
-          }
-          optionLabels={skillLabels}
-          placeholder="Search skills"
-        />
         {value.skills.length === 0 && (
           <p className="text-xs text-muted-foreground">
-            Select at least one skill to continue.
+            Add at least one skill in Profile Setup to continue.
           </p>
         )}
         {value.skills.length > 0 && (
@@ -89,12 +58,14 @@ export function PortfolioStep({
         )}
       </BentoCard>
 
-      <BentoCard title="Add portfolio URL" icon={Link2}>
+      <BentoCard title="Add your work" icon={Link2} span="3">
+        <p className="text-sm text-muted-foreground">Share a public link to your work. Direct file uploads are not available yet.</p>
         <div className="flex flex-col gap-2">
           {value.links.map((link, index) => (
             <div key={index} className="flex min-w-0 items-center gap-2">
               <Input
                 type="url"
+                aria-label={`Portfolio link ${index + 1}`}
                 placeholder="https://drive.google.com/..."
                 value={link}
                 onChange={(e) => updateLink(index, e.target.value)}

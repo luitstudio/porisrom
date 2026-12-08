@@ -5,6 +5,9 @@ import { PrismaService } from "../prisma/prisma.service";
 import { StorageMutationCoordinator, type StorageMutationLease } from "../storage-maintenance/storage-mutation-coordinator.service";
 import type { UpdateCompanyProfileDto } from "./dto/update-company-profile.dto";
 import { ProfilePhotoStorageService } from "./profile-photo-storage.service";
+import { normalizePhoneNumber } from "./phone-number";
+import { COMPANY_BUSINESS_CATEGORIES, INDIVIDUAL_HIRING_PURPOSES } from "@porisrom/shared-types";
+import type { ClientProfileDraftDto } from "./dto/client-profile-draft.dto";
 
 const PROFILE_INCLUDE = {
   categories: { include: { category: true } },
@@ -32,12 +35,18 @@ const OWNER_PROFILE_SELECT = {
   about: true,
   address: true,
   state: true,
+  clientType: true,
+  businessCategory: true,
+  hiringPurpose: true,
+  contactPerson: true,
+  websiteUrl: true,
+  district: true,
   verificationStatus: true,
   isBadgeVerified: true,
   ratingAvg: true,
   ratingCount: true,
   documents: { select: { id: true, type: true, uploadStatus: true, createdAt: true, updatedAt: true } },
-  user: { select: { id: true, name: true, isOnboarded: true } },
+  user: { select: { id: true, name: true, phone: true, isOnboarded: true } },
   categories: {
     select: { category: { select: { id: true, name: true, slug: true } } },
   },
@@ -70,7 +79,7 @@ export class CompanyProfileService {
     return {
       ...ownerProfile,
       isOnboarded: user.isOnboarded,
-      user: { id: user.id, name: user.name },
+      user: { id: user.id, name: user.name, phone: user.phone },
     };
   }
 
@@ -85,9 +94,71 @@ export class CompanyProfileService {
     return profile;
   }
 
-  async upsertOwn(userId: string, dto: UpdateCompanyProfileDto) {
-    return this.prisma.db.$transaction(async (tx) => {
+  async saveClientDraft(userId: string, dto: ClientProfileDraftDto) {
+    if (dto.businessCategory && !COMPANY_BUSINESS_CATEGORIES.some(item => item.id === dto.businessCategory)) throw new BadRequestException("Invalid business category");
+    if (dto.hiringPurpose && !INDIVIDUAL_HIRING_PURPOSES.some(item => item.id === dto.hiringPurpose)) throw new BadRequestException("Invalid hiring purpose");
+    if (dto.websiteUrl?.trim()) {
+      try { const url = new URL(dto.websiteUrl); if (!["http:", "https:"].includes(url.protocol)) throw new Error(); }
+      catch { throw new BadRequestException("Enter a valid HTTP or HTTPS website URL"); }
+    }
+    const phone = dto.phone?.trim() ? normalizePhoneNumber(dto.phone) : undefined;
+    return this.prisma.db.$transaction(async tx => {
+      await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${userId} FOR UPDATE`;
+      const user = await tx.user.findUnique({ where: { id: userId }, select: { name: true, isOnboarded: true } });
+      if (!user) throw new NotFoundException("User not found");
+      if (user.isOnboarded) throw new BadRequestException("Completed profiles cannot change account type through onboarding");
       const existing = await tx.companyProfile.findUnique({ where: { userId } });
+      const switched = existing?.clientType !== dto.clientType;
+      const changes = {
+        clientType: dto.clientType,
+        companyName: dto.clientType === "company" ? (dto.companyName === undefined ? (switched ? "" : existing?.companyName ?? "") : dto.companyName.trim()) : (dto.name?.trim() || user.name),
+        contactPerson: dto.clientType === "company" ? (dto.contactPerson === undefined ? (switched ? null : existing?.contactPerson ?? null) : dto.contactPerson.trim() || null) : null,
+        businessCategory: dto.clientType === "company" ? (dto.businessCategory || (switched ? null : existing?.businessCategory) || null) : null,
+        hiringPurpose: dto.clientType === "individual" ? (dto.hiringPurpose || (switched ? null : existing?.hiringPurpose) || null) : null,
+        websiteUrl: dto.clientType === "company" ? (dto.websiteUrl === undefined ? (switched ? null : existing?.websiteUrl ?? null) : dto.websiteUrl.trim() || null) : null,
+        address: dto.address === undefined ? (switched ? null : existing?.address ?? null) : dto.address.trim() || null,
+        state: dto.state === undefined ? (switched ? null : existing?.state ?? null) : dto.state.trim() || null,
+        district: dto.district === undefined ? (switched ? null : existing?.district ?? null) : dto.district.trim() || null,
+      };
+      const profile = await tx.companyProfile.upsert({ where: { userId }, create: { userId, ...changes }, update: changes });
+      if (phone || (dto.clientType === "individual" && dto.name?.trim())) await tx.user.update({ where: { id: userId }, data: { ...(phone ? { phone } : {}), ...(dto.clientType === "individual" && dto.name?.trim() ? { name: dto.name.trim() } : {}) } });
+      return profile;
+    });
+  }
+
+  async completeClientOnboarding(userId: string) {
+    return this.prisma.db.$transaction(async tx => {
+      await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${userId} FOR UPDATE`;
+      const user = await tx.user.findUnique({ where: { id: userId }, select: { name: true, email: true, phone: true, isOnboarded: true, termsAcceptedAt: true, privacyPolicyAcceptedAt: true } });
+      if (!user) throw new NotFoundException("User not found");
+      if (user.isOnboarded) return { completed: true };
+      if (!user.phone) throw new BadRequestException("Phone number is required before submitting your profile");
+      const profile = await tx.companyProfile.findUnique({ where: { userId } });
+      if (!profile?.clientType || !user.email || !user.termsAcceptedAt || !user.privacyPolicyAcceptedAt || !profile.address || !profile.state || !profile.district) throw new BadRequestException("Complete all required profile fields and accept the terms before submitting");
+      normalizePhoneNumber(user.phone);
+      if (profile.clientType === "company" && (!profile.companyName.trim() || !profile.contactPerson?.trim() || !COMPANY_BUSINESS_CATEGORIES.some(item => item.id === profile.businessCategory))) throw new BadRequestException("Complete the company name, contact person and business category");
+      if (profile.clientType === "individual" && (!user.name.trim() || !INDIVIDUAL_HIRING_PURPOSES.some(item => item.id === profile.hiringPurpose))) throw new BadRequestException("Complete your name and hiring purpose");
+      await tx.user.update({ where: { id: userId }, data: { isOnboarded: true, profileCompleteness: 100 } });
+      return { completed: true };
+    });
+  }
+
+  async upsertOwn(userId: string, dto: UpdateCompanyProfileDto) {
+    const phone = dto.phone?.trim() ? normalizePhoneNumber(dto.phone) : undefined;
+    return this.prisma.db.$transaction(async (tx) => {
+      const user = await tx.user.findUnique({ where: { id: userId }, select: { phone: true, isOnboarded: true } });
+      if (!user) throw new NotFoundException("User not found");
+      const existing = await tx.companyProfile.findUnique({ where: { userId } });
+      if (!user.isOnboarded && existing?.clientType) throw new BadRequestException("Complete onboarding before editing your profile");
+      if (dto.websiteUrl?.trim()) {
+        try { const url = new URL(dto.websiteUrl); if (!["http:", "https:"].includes(url.protocol)) throw new Error(); }
+        catch { throw new BadRequestException("Enter a valid HTTP or HTTPS website URL"); }
+      }
+      if (dto.businessCategory && !COMPANY_BUSINESS_CATEGORIES.some(item => item.id === dto.businessCategory)) throw new BadRequestException("Invalid business category");
+      if (dto.hiringPurpose && !INDIVIDUAL_HIRING_PURPOSES.some(item => item.id === dto.hiringPurpose)) throw new BadRequestException("Invalid hiring purpose");
+      if (existing?.clientType && (!(dto.address ?? existing.address)?.trim() || !(dto.state ?? existing.state)?.trim() || !(dto.district ?? existing.district)?.trim() || !(phone ?? user.phone))) throw new BadRequestException("Phone number and location are required");
+      if (existing?.clientType === "company" && (!dto.companyName.trim() || !(dto.contactPerson ?? existing.contactPerson)?.trim() || !(dto.businessCategory ?? existing.businessCategory))) throw new BadRequestException("Company name, contact person and business category are required");
+      if (existing?.clientType === "individual" && (!(dto.name ?? dto.companyName).trim() || !(dto.hiringPurpose ?? existing.hiringPurpose))) throw new BadRequestException("Name and hiring purpose are required");
       if (dto.categoryIds) await this.assertCategoryIdsExist(tx, dto.categoryIds);
 
       const profile = await tx.companyProfile.upsert({
@@ -106,6 +177,8 @@ export class CompanyProfileService {
           about: dto.about,
           address: dto.address,
           state: dto.state,
+          ...(existing?.clientType === "company" ? { contactPerson: dto.contactPerson?.trim(), businessCategory: dto.businessCategory, websiteUrl: dto.websiteUrl === undefined ? undefined : dto.websiteUrl.trim() || null, district: dto.district } : {}),
+          ...(existing?.clientType === "individual" ? { hiringPurpose: dto.hiringPurpose, district: dto.district } : {}),
           ...(existing?.verificationStatus === "rejected" ? { verificationStatus: "pending" as const } : {}),
         },
       });
@@ -120,7 +193,7 @@ export class CompanyProfileService {
 
       await tx.user.update({
         where: { id: userId },
-        data: { isOnboarded: true, profileCompleteness: 100 },
+        data: { isOnboarded: true, profileCompleteness: 100, ...(phone ? { phone } : {}), ...(existing?.clientType === "individual" && dto.name?.trim() ? { name: dto.name.trim() } : {}) },
       });
 
       return tx.companyProfile.findUnique({

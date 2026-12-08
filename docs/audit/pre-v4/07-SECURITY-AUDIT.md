@@ -1,0 +1,7 @@
+# Security
+
+**SEC-01** | Severity: high | Affected: OAuth client secret shown in conversation/IDE context | Evidence: credential material was included in user-supplied context; value intentionally omitted | Impact: anyone with access to that context could potentially misuse the credential, depending on provider configuration | Recommendation: rotate/revoke at the provider, update authorized deployments through the secret manager, and review access logs; do not paste values into reports | Effort: 0.5–1 day | Priority: P0 | Verification: exposure observed; exploitation and provider configuration unverified.
+
+**SEC-02** | Severity: informational | Affected: authentication, uploads and deployment | Evidence: Auth.js and backend JWT/session code, role guards, Google authentication, upload controllers and Cloudinary integration exist | Impact: protection cannot be established from presence of code | Recommendation: independently verify token rotation/revocation, CSRF, object ownership, private document access, file type/size validation and security headers against isolated deployment | Effort: 3–5 days | Priority: P1 | Verification: static partial inspection; no penetration test.
+
+No dependency vulnerability scan was completed; no assertion of vulnerability-free dependencies is made. Security headers may be supplied by an external proxy; actual response headers were not checked. No production credentials or data were intentionally read for this audit.

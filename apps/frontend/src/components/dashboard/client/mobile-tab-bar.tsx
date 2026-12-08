@@ -24,7 +24,7 @@ export function ClientMobileTabBar() {
     >
       {CLIENT_MOBILE_NAV_ITEMS.map(({ label, href, icon: Icon }) => {
         const isActive =
-          href === "/dashboard/client" ? pathname === href : pathname.startsWith(href);
+          href === "/dashboard/client" ? pathname === href || pathname === "/dashboard" : pathname.startsWith(href);
 
         return (
           <Link

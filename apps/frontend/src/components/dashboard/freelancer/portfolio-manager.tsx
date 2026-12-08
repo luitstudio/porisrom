@@ -1,17 +1,16 @@
 "use client";
 
 import * as React from "react";
-import { ExternalLink, Link as LinkIcon, Plus, Trash2 } from "lucide-react";
+import Link from "next/link";
+import { ExternalLink, Image as ImageIcon, Layers, Link as LinkIcon, Trash2, Type } from "lucide-react";
 
 import {
   createPortfolioItemAction,
   deletePortfolioItemAction,
   type PortfolioItem,
 } from "@/app/dashboard/freelancer/portfolio/actions";
-import { BentoCard } from "@/components/onboarding/bento-card";
-import { Button } from "@/components/ui/button";
-import { Card, CardAction, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
+import styles from "@/app/dashboard/freelancer/portfolio/portfolio.module.css";
+import { NotificationBell } from "@/components/notifications/notification-bell";
 
 type Feedback = { kind: "success" | "error"; text: string };
 
@@ -24,7 +23,7 @@ function isHttpUrl(value: string) {
   }
 }
 
-export function PortfolioManager({ initialItems }: { initialItems: PortfolioItem[] }) {
+export function PortfolioManager({ initialItems, accessToken, name }: { initialItems: PortfolioItem[]; accessToken: string; name: string }) {
   const [items, setItems] = React.useState(initialItems);
   const [title, setTitle] = React.useState("");
   const [url, setUrl] = React.useState("");
@@ -70,84 +69,18 @@ export function PortfolioManager({ initialItems }: { initialItems: PortfolioItem
   }
 
   return (
-    <main className="p-4 sm:p-6 lg:p-8">
-      <div className="mx-auto max-w-5xl space-y-6">
-        <div>
-          <h1 className="font-display text-2xl font-semibold text-foreground sm:text-3xl">Portfolio</h1>
-          <p className="mt-1 text-sm text-muted-foreground">Share links to your strongest work and case studies.</p>
-        </div>
-
-        <form onSubmit={addItem}>
-          <BentoCard title="Add portfolio item" icon={Plus} span="3">
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <Input value={title} onChange={(event) => setTitle(event.target.value)} placeholder="Project title" required />
-              <Input
-                type="url"
-                value={url}
-                onChange={(event) => setUrl(event.target.value)}
-                placeholder="https://example.com/project"
-                aria-invalid={!urlIsValid}
-                required
-              />
-            </div>
-            {!urlIsValid && <p className="text-xs text-destructive">Enter a valid HTTP or HTTPS URL.</p>}
-            <div className="flex justify-end">
-              <Button type="submit" disabled={saving || deletingId !== null || !trimmedTitle || !isHttpUrl(trimmedUrl)}>
-                <LinkIcon className="size-4" />
-                {saving ? "Adding..." : "Add link"}
-              </Button>
-            </div>
-          </BentoCard>
-        </form>
-
-        {feedback && (
-          <p className={feedback.kind === "success" ? "text-sm text-primary" : "text-sm text-destructive"}>
-            {feedback.text}
-          </p>
-        )}
-
-        {items.length === 0 ? (
-          <BentoCard title="Your work" icon={LinkIcon} span="3">
-            <p className="py-8 text-center text-sm text-muted-foreground">
-              No portfolio items yet. Add your first project link above.
-            </p>
-          </BentoCard>
-        ) : (
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            {items.map((item) => (
-              <Card key={item.id} className="border-border shadow-[0_1px_2px_rgba(20,21,43,0.04)]">
-                <CardHeader>
-                  <CardTitle className="pr-10 font-display text-lg">{item.title}</CardTitle>
-                  <CardAction>
-                    <Button
-                      type="button"
-                      variant="destructive"
-                      size="icon"
-                      aria-label={`Delete ${item.title}`}
-                      disabled={saving || deletingId !== null}
-                      onClick={() => void deleteItem(item)}
-                    >
-                      <Trash2 className="size-4" />
-                    </Button>
-                  </CardAction>
-                </CardHeader>
-                <CardContent>
-                  <a
-                    href={item.url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex max-w-full items-center gap-1.5 text-sm font-medium text-primary hover:underline"
-                  >
-                    <span className="truncate">{item.url}</span>
-                    <ExternalLink className="size-3.5 shrink-0" />
-                  </a>
-                  {deletingId === item.id && <p className="mt-3 text-xs text-muted-foreground">Deleting...</p>}
-                </CardContent>
-              </Card>
-            ))}
-          </div>
-        )}
-      </div>
+    <main className={styles.page}>
+      <div className={styles.header}><div><h1>Portfolio</h1><p>Share links to your strongest work and case studies.</p></div><div className={styles.controls}><NotificationBell accessToken={accessToken} messagesHref="/dashboard/freelancer/messages" /><Link href="/dashboard/freelancer/settings" aria-label="Profile settings" className={styles.account}>{name.trim().charAt(0).toUpperCase() || "U"}</Link></div></div>
+      <form className={styles.addPanel} onSubmit={addItem}>
+        <div className={styles.panelHeading}><span className={styles.purpleIcon}><ImageIcon size={26} /></span><div><h2>Add portfolio item</h2><p>Showcase your best work with a project title and link.</p></div></div>
+        <svg className={styles.addArt} viewBox="0 0 180 115" fill="none" aria-hidden="true"><defs><linearGradient id="portfolioImages" x1="0" y1="0" x2="1" y2="1"><stop stopColor="#e4dbff"/><stop offset="1" stopColor="#ad92fa"/></linearGradient></defs><rect x="28" y="28" width="95" height="70" rx="10" transform="rotate(-12 28 28)" fill="#e3d9ff"/><rect x="56" y="9" width="102" height="78" rx="11" transform="rotate(9 56 9)" fill="#f9f6ff"/><rect x="62" y="17" width="90" height="65" rx="8" transform="rotate(9 62 17)" fill="url(#portfolioImages)"/><path d="m72 70 24-24 15 19 11-8 15 20z" fill="#9474ee"/><circle cx="126" cy="37" r="8" fill="#fff"/><path d="m158 8 2-8m7 14 7-6m-2 16 8-3" stroke="#8c67ee" strokeWidth="4" strokeLinecap="round"/></svg>
+        <div className={styles.formRow}><label className={styles.inputWrap}><span className="sr-only">Project title</span><Type size={20} aria-hidden="true"/><input value={title} onChange={(event) => setTitle(event.target.value)} placeholder="Project title" required /></label><label className={styles.inputWrap}><span className="sr-only">Project URL</span><LinkIcon size={20} aria-hidden="true"/><input type="url" value={url} onChange={(event) => setUrl(event.target.value)} placeholder="https://example.com/project" aria-invalid={!urlIsValid} aria-describedby={!urlIsValid ? "portfolio-url-error" : undefined} required /></label><button className={styles.addButton} type="submit" disabled={saving || deletingId !== null || !trimmedTitle || !isHttpUrl(trimmedUrl)}><LinkIcon size={18}/>{saving ? "Adding..." : "Add link"}</button></div>
+        {!urlIsValid && <p id="portfolio-url-error" className={styles.error}>Enter a valid HTTP or HTTPS URL.</p>}
+      </form>
+      {feedback && <p role="status" className={feedback.kind === "success" ? styles.success : styles.error}>{feedback.text}</p>}
+      <section className={styles.workPanel}><div className={styles.panelHeading}><span className={styles.blueIcon}><Layers size={26} /></span><div><h2>Your work</h2><p>Manage your portfolio items.</p></div></div>
+        {items.length === 0 ? <div className={styles.empty}><svg className={styles.folder} viewBox="0 0 180 150" fill="none" aria-hidden="true"><defs><linearGradient id="portfolioFolder" x1="0" y1="0" x2="0" y2="1"><stop stopColor="#d9ccff"/><stop offset="1" stopColor="#a78ff5"/></linearGradient></defs><rect x="31" y="48" width="105" height="70" rx="12" transform="rotate(-8 31 48)" fill="#a996f3"/><rect x="75" y="14" width="75" height="72" rx="10" transform="rotate(9 75 14)" fill="#eeeaff"/><path d="m78 74 22-25 15 17 10-7 18 20z" fill="#8dc8f5"/><circle cx="126" cy="38" r="8" fill="#ffcc2a"/><path d="M43 90a11 11 0 0 1 11-9h107l-12 42a11 11 0 0 1-11 8H37z" fill="url(#portfolioFolder)"/><path d="m151 13 4-10m5 18 8-7m-4 18 10-2" stroke="#a77df4" strokeWidth="4" strokeLinecap="round"/></svg><h3>No portfolio items yet</h3><p>Add your first project link above to get started.</p><svg className={styles.wave} viewBox="0 0 800 120" preserveAspectRatio="none" aria-hidden="true"><path d="M0 75C140-10 210 20 350 65S610 90 720 30 800 30 800 30V120H0Z" fill="#f1ebfc"/></svg></div> : <div className={styles.itemGrid}>{items.map((item) => <article key={item.id} className={styles.item}><div className={styles.itemHeading}><h3>{item.title}</h3><button type="button" className={styles.deleteButton} aria-label={`Delete ${item.title}`} disabled={saving || deletingId !== null} onClick={() => void deleteItem(item)}><Trash2 size={18}/></button></div><a href={item.url} target="_blank" rel="noreferrer"><span>{item.url}</span><ExternalLink size={15}/></a>{deletingId === item.id && <p>Deleting...</p>}</article>)}</div>}
+      </section>
     </main>
   );
 }

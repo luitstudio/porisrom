@@ -1,0 +1,9 @@
+# Current architecture
+
+Monorepo managed by pnpm 9 and Turbo. `apps/frontend` and `apps/admin` are separate Next.js 16.2.9 / React 19.2.4 applications; `apps/backend` is NestJS 11 with Express, Socket.IO and a PostgreSQL-backed Socket.IO adapter. The canonical Prisma 7 schema is in `packages/database`; `packages/shared-types` shares contracts. Backup admission, finalizer and verifier are separate Node/TypeScript services. Backend owns business data access, with backup services also consuming database packages. Frontend uses Auth.js/NextAuth 5 beta and backend JWT sessions; Google identity, bcrypt, Cloudinary and realtime sockets are integrated in code. Tailwind 4 supplies styling. Versions are manifest declarations; actual deployment versions remain unverified.
+
+Configuration includes Dockerfile, local/staging/production Compose, `.github/workflows/verify.yml`, production preflight, backup timers and runbooks. Hosting actually in use and operational status are unverified. Documentation includes README, SETUP, handover, PRD, API/data model, staging, incident and recovery runbooks; historical reports are claims from their own dates, not evidence of current state.
+
+Git history at inspection: `ef966a3`, preceded by `219ee5c`, `9e4b8bb`, `f66e5bb`, `45d7347`, focused on backup runner integration. Existing modified and untracked files cover backend backup work and frontend auth/domain/UI changes. See 09 for status and generated-file caveat.
+
+**ARCH-01** | Severity: informational | Affected: repository architecture | Evidence: package manifests and Compose files | Impact: multiple independently deployed boundaries increase release coordination needs | Recommendation: retain explicit contracts and document live topology and ownership | Effort: 1–2 days | Priority: P1 | Verification: static only; deployment unverified.

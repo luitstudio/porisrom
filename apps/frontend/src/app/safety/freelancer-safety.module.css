@@ -1,0 +1,44 @@
+.page { max-width: 1440px; margin: 0 auto; padding: 48px 40px 110px; color: #111; }
+.top { display: flex; justify-content: space-between; gap: 20px; }
+.back { display: inline-flex; align-items: center; gap: 7px; color: #59627c; font-size: 14px; font-weight: 600; }
+.back svg { color: #7040ff; }
+.title { display: flex; align-items: center; gap: 16px; margin-top: 16px; }
+.title > span, .purpleIcon, .greenIcon, .orangeIcon { display: grid; width: 52px; height: 52px; flex: none; place-items: center; border-radius: 16px; }
+.title > span, .purpleIcon { color: #7040ff; background: #ede5ff; }
+.greenIcon { color: #00a932; background: #e0f7e7; }
+.orangeIcon { color: #f97316; background: #ffeadf; }
+.title h1 { font-size: clamp(30px, 3vw, 40px); font-weight: 750; line-height: 1.15; letter-spacing: -.04em; }
+.subtitle { margin-top: 10px; color: #59627c; font-size: 16px; }
+.controls { display: flex; align-items: flex-start; gap: 18px; }
+.account { display: grid; width: 48px; height: 48px; flex: none; place-items: center; border-radius: 50%; background: #111; color: white; font-size: 18px; font-weight: 600; }
+.security, .support, .blocks, .history { min-width: 0; border-radius: 21px; padding: 24px; }
+.security { position: relative; overflow: hidden; margin-top: 28px; padding-right: 155px; background: #f6f2fc; }
+.sectionTitle { display: flex; align-items: flex-start; gap: 16px; min-width: 0; }
+.sectionTitle h2 { color: #111; font-size: 22px; font-weight: 700; line-height: 1.25; letter-spacing: -.03em; }
+.sectionTitle p { margin-top: 6px; color: #59627c; font-size: 14px; line-height: 1.6; }
+.shieldArt { position: absolute; right: 15px; bottom: 3px; width: 130px; height: 120px; pointer-events: none; }
+.support { margin-top: 24px; border: 1px solid #e4dafa; background: #fcfaff; }
+.support .sectionTitle { align-items: center; }
+.supportForm form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 18px 24px; margin: 22px 0 0; padding: 0; border: 0; }
+.supportForm form > label { display: block; margin: 0; color: #111; font-size: 14px; font-weight: 600; }
+.supportForm select, .supportForm textarea { display: block; box-sizing: border-box; width: 100%; margin: 6px 0 0; padding: 12px 14px; border: 1px solid #dbddeb; border-radius: 14px; background: #fff; color: #111; font-size: 14px; font-weight: 400; }
+.supportForm select { height: 48px; text-transform: capitalize; }
+.supportForm textarea { min-height: 96px; resize: vertical; }
+.supportForm select:focus-visible, .supportForm textarea:focus-visible { outline: 2px solid #9473ff; outline-offset: 2px; }
+.supportForm form > button { justify-self: start; min-height: 46px; margin: 0; padding: 0 22px; border: 0; border-radius: 999px; background: #5930f5; color: #fff; font-size: 14px; font-weight: 650; }
+.supportForm form > button:hover:not(:disabled) { background: #4820d5; }
+.supportForm form > button:disabled { opacity: .6; }
+.supportForm form > p { grid-column: 1 / -1; margin: 0; }
+.lower { display: grid; grid-template-columns: minmax(0, 42fr) minmax(0, 58fr); gap: 24px; margin-top: 24px; align-items: start; }
+.blocks { border: 1px solid #ddf2e6; background: #f1faf5; }
+.history { border: 1px solid #fce7db; background: #fff6f0; }
+.noBlocks, .privacy { display: flex; align-items: center; gap: 10px; margin: 20px 0 0 68px; padding: 12px 16px; border-radius: 16px; font-size: 14px; }
+.noBlocks { background: #e3f7e9; color: #009b2a; font-weight: 650; }
+.privacy { background: #fdede2; color: #59627c; }
+.privacy svg { flex: none; color: #f97316; }
+.blockList, .cases { margin-top: 16px; overflow-wrap: anywhere; }
+.blockList > div, .cases article { padding: 12px 0; border-top: 1px solid rgba(100,116,139,.15); }
+.cases h3 { font-weight: 650; text-transform: capitalize; }
+.cases p, .cases li { margin-top: 5px; color: #59627c; font-size: 14px; }
+@media (max-width: 800px) { .lower { grid-template-columns: 1fr; gap: 16px; } }
+@media (max-width: 640px) { .page { padding: 32px 20px 110px; }.account { width: 40px; height: 40px; }.subtitle { font-size: 14px; }.security, .support, .blocks, .history { padding: 20px; }.security { padding-right: 20px; }.shieldArt { opacity: .12; right: 5px; }.security .sectionTitle { position: relative; z-index: 1; }.sectionTitle h2 { font-size: 19px; }.supportForm form { grid-template-columns: 1fr; }.supportForm form > button { width: 100%; }.noBlocks, .privacy { margin-left: 0; }.title > span, .purpleIcon, .greenIcon, .orangeIcon { width: 44px; height: 44px; border-radius: 13px; } }

@@ -4,6 +4,7 @@ import type { Role } from "@porisrom/database";
 import { auditedAdminMutation } from "./audited-mutation";
 import { PrismaService } from "../prisma/prisma.service";
 import { RealtimeGateway } from "../realtime/realtime.gateway";
+import { COMPANY_BUSINESS_CATEGORIES, INDIVIDUAL_HIRING_PURPOSES } from "@porisrom/shared-types";
 
 const ADMIN_USER_LIST_SELECT = {
   id: true,
@@ -11,6 +12,7 @@ const ADMIN_USER_LIST_SELECT = {
   email: true,
   role: true,
   status: true,
+  isOnboarded: true,
   createdAt: true,
   freelancerProfile: {
     select: {
@@ -22,6 +24,7 @@ const ADMIN_USER_LIST_SELECT = {
   },
   companyProfile: {
     select: {
+      clientType: true,
       verificationStatus: true,
       isBadgeVerified: true,
       ratingAvg: true,
@@ -51,6 +54,8 @@ export class AdminService {
       select: {
         id: true,
         name: true,
+        email: true,
+        phone: true,
         role: true,
         status: true,
         isOnboarded: true,
@@ -75,6 +80,12 @@ export class AdminService {
           select: {
             id: true,
             companyName: true,
+            clientType: true,
+            businessCategory: true,
+            hiringPurpose: true,
+            contactPerson: true,
+            websiteUrl: true,
+            district: true,
             about: true,
             address: true,
             state: true,
@@ -100,7 +111,8 @@ export class AdminService {
       throw new NotFoundException(`${user.role === "freelancer" ? "Freelancer" : "Company"} profile not found`);
     }
 
-    return { id: user.id, name: user.name, role: user.role, status: user.status, isOnboarded: user.isOnboarded, profile };
+    const clientProfile = user.role === "client" ? user.companyProfile : null;
+    return { id: user.id, name: user.name, email: user.email, phone: user.phone, role: user.role, status: user.status, isOnboarded: user.isOnboarded, profile: clientProfile ? { ...clientProfile, businessCategoryLabel: COMPANY_BUSINESS_CATEGORIES.find(item => item.id === clientProfile.businessCategory)?.name ?? null, hiringPurposeLabel: INDIVIDUAL_HIRING_PURPOSES.find(item => item.id === clientProfile.hiringPurpose)?.name ?? null } : profile };
   }
 
   approveProfile(userId: string, adminId: string) {
@@ -405,6 +417,7 @@ export class AdminService {
         if (!profile) {
           throw new NotFoundException("Company profile not found");
         }
+        if (!user.isOnboarded && profile.clientType) throw new ConflictException("Client onboarding has not been submitted");
         return tx.companyProfile.update({ where: { userId }, data: { verificationStatus: status } });
       }
 

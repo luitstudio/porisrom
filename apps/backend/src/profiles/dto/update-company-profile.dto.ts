@@ -1,6 +1,16 @@
 import { IsArray, IsOptional, IsString, MaxLength, MinLength } from "class-validator";
 
 export class UpdateCompanyProfileDto {
+  @IsOptional() @IsString() @MaxLength(160) name?: string;
+  @IsOptional() @IsString() @MaxLength(160) contactPerson?: string;
+  @IsOptional() @IsString() @MaxLength(100) businessCategory?: string;
+  @IsOptional() @IsString() @MaxLength(100) hiringPurpose?: string;
+  @IsOptional() @IsString() @MaxLength(2048) websiteUrl?: string;
+  @IsOptional() @IsString() @MaxLength(100) district?: string;
+  @IsOptional()
+  @IsString()
+  @MaxLength(32)
+  phone?: string;
   @MinLength(1)
   companyName!: string;
 

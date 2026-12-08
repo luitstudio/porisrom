@@ -1,7 +1,7 @@
 "use server";
 
 import { auth } from "@/auth";
-import { backendFetch, getBackendUrl } from "@/lib/backend-api";
+import { backendFetch, BackendApiError, getBackendUrl } from "@/lib/backend-api";
 import type { OnboardingRole } from "@/lib/onboarding-types";
 
 function dashboardPathFor(role: OnboardingRole) {
@@ -9,6 +9,8 @@ function dashboardPathFor(role: OnboardingRole) {
 }
 
 export type SubmitFreelancerProfileInput = {
+  name: string;
+  phone: string;
   about: string;
   address: string;
   state: string;
@@ -17,11 +19,51 @@ export type SubmitFreelancerProfileInput = {
   experience: string;
   categoryIds: string[];
   skillIds: string[];
+  customSkillNames: string[];
+  customProfessionNames: string[];
   links: string[];
 };
 
+export async function saveFreelancerDraftAction(data: Omit<SubmitFreelancerProfileInput, "links">): Promise<{ saved: true } | { error: string }> {
+  const session = await auth();
+  if (!session?.accessToken || session.user.role !== "freelancer") return { error: "You need a freelancer account to save your profile." };
+  try {
+    await backendFetch("/freelancers/me/draft", { method: "PATCH", accessToken: session.accessToken, body: { name: data.name.trim() || undefined, phone: data.phone, bio: data.about, address: data.address, state: data.state, district: data.district, languages: data.language ? [data.language] : [], experienceLevel: data.experience, categoryIds: data.categoryIds, customProfessionNames: data.customProfessionNames, skillIds: data.skillIds, customSkillNames: data.customSkillNames } });
+    return { saved: true };
+  } catch { return { error: "Could not save your profile. Check your phone number and try again." }; }
+}
+
+export async function finishFreelancerOnboardingAction(): Promise<{ completed: true } | { error: string }> {
+  const session = await auth();
+  if (!session?.accessToken || session.user.role !== "freelancer") return { error: "You need a freelancer account to continue." };
+  try { await backendFetch("/freelancers/me/complete-onboarding", { method: "POST", accessToken: session.accessToken }); return { completed: true }; }
+  catch { return { error: "Add a valid phone number, full name and category before finishing." }; }
+}
+
+export async function savePortfolioLinksAction(links: string[]): Promise<{ saved: true } | { error: string }> {
+  const session = await auth();
+  if (!session?.accessToken || session.user.role !== "freelancer") return { error: "You need a freelancer account to save your work." };
+  const urls = [...new Set(links.map(link => link.trim()).filter(Boolean))];
+  for (const link of urls) {
+    try { const url = new URL(link); if (url.protocol !== "https:" && url.protocol !== "http:") throw new Error("invalid"); }
+    catch { return { error: "Enter a valid HTTP or HTTPS portfolio link." }; }
+  }
+  try {
+    const profile = await backendFetch<{ portfolioItems: { id: string; type: string; url: string }[] }>("/freelancers/me", { accessToken: session.accessToken });
+    const existing = profile.portfolioItems.filter(item => item.type === "link");
+    for (const url of urls.filter(link => !existing.some(item => item.url === link))) {
+      await backendFetch("/freelancers/me/portfolio", { method: "POST", accessToken: session.accessToken, body: { title: "Portfolio link", type: "link", url } });
+    }
+    for (const item of existing.filter(item => !urls.includes(item.url))) {
+      await backendFetch(`/freelancers/me/portfolio/${encodeURIComponent(item.id)}`, { method: "DELETE", accessToken: session.accessToken });
+    }
+    return { saved: true };
+  } catch { return { error: "Could not save your portfolio links. Please try again." }; }
+}
+
 export type SubmitCompanyProfileInput = {
   companyName: string;
+  phone: string;
   about: string;
   address: string;
   state: string;
@@ -40,10 +82,12 @@ export async function completeOnboardingAction(
   try {
     if (role === "freelancer") {
       const freelancerData = data as SubmitFreelancerProfileInput;
-      await backendFetch("/freelancers/me", {
+      await backendFetch("/freelancers/me/draft", {
         method: "PATCH",
         accessToken: session.accessToken,
         body: {
+          name: freelancerData.name,
+          phone: freelancerData.phone,
           bio: freelancerData.about,
           address: freelancerData.address,
           state: freelancerData.state,
@@ -51,7 +95,9 @@ export async function completeOnboardingAction(
           languages: freelancerData.language ? [freelancerData.language] : [],
           experienceLevel: freelancerData.experience,
           categoryIds: freelancerData.categoryIds,
+          customProfessionNames: freelancerData.customProfessionNames,
           skillIds: freelancerData.skillIds,
+          customSkillNames: freelancerData.customSkillNames,
         },
       });
 
@@ -70,6 +116,7 @@ export async function completeOnboardingAction(
         accessToken: session.accessToken,
         body: {
           companyName: companyData.companyName,
+          phone: companyData.phone,
           about: companyData.about,
           address: companyData.address,
           state: companyData.state,
@@ -77,7 +124,8 @@ export async function completeOnboardingAction(
         },
       });
     }
-  } catch {
+  } catch (error) {
+    if (error instanceof BackendApiError && error.status === 400) return { error: error.message };
     return { error: "Something went wrong while saving your profile. Please try again." };
   }
 

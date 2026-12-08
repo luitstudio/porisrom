@@ -39,7 +39,7 @@ export function MobileTabBar({ accessToken }: { accessToken: string }) {
             href={item.href}
             className={cn(
               "flex min-h-11 min-w-0 flex-1 flex-col items-center justify-center gap-1 rounded-[var(--radius-control)] px-0.5 py-1.5 text-center text-[10px] font-medium leading-none min-[375px]:text-[11px]",
-              isActive ? "bg-sidebar-accent text-sidebar-accent-foreground" : "text-muted-foreground"
+              isActive ? "text-white" : "text-[#999999]"
             )}
             aria-current={isActive ? "page" : undefined}
           >
@@ -55,7 +55,7 @@ export function MobileTabBar({ accessToken }: { accessToken: string }) {
           aria-current={isMoreActive ? "page" : undefined}
           className={cn(
             "flex min-h-11 min-w-0 flex-1 flex-col items-center justify-center gap-1 rounded-[var(--radius-control)] px-0.5 py-1.5 text-[10px] font-medium leading-none min-[375px]:text-[11px]",
-            isMoreActive ? "bg-sidebar-accent text-sidebar-accent-foreground" : "text-muted-foreground"
+            isMoreActive ? "text-white" : "text-[#999999]"
           )}
         >
           <Menu className="size-4" aria-hidden="true" />

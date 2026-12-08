@@ -1,0 +1,7 @@
+# Admin panel
+
+Modules present: overview, users and user detail/document review, conversations, work assignments, payments and payment detail, reviews, safety, notifications and action log. `apps/admin/src/components/nav.tsx` provides navigation, mobile drawer and light/dark preference. Overview calls backend analytics, users and action-log endpoints. Backend admin controller declares JWT and role guards. These observations do not prove CRUD, filters, pagination or authorization enforcement end to end.
+
+**ADM-01** | Severity: medium | Affected: admin overview | Evidence: `apps/admin/src/app/(protected)/page.tsx` fetches `/admin/users` and filters/counts the returned array in the page | Impact: scalability and metric completeness depend on endpoint size and pagination behavior | Recommendation: verify pagination and use server-side aggregate metrics with explicit totals | Effort: 1–3 days | Priority: P1 | Verification: static; scale impact not measured.
+
+**ADM-02** | Severity: informational | Affected: all admin modules | Evidence: 25 targeted unit tests pass, mostly mocked session and action tests; no authenticated browser session was used | Impact: real CRUD, error recovery, permissions, themes and small-screen usability remain unknown | Recommendation: retain modules provisionally; exercise each with isolated fixtures, including negative role tests and audit logging | Effort: 3–5 days | Priority: P1 | Verification: unit tests passed; workflows unverified.

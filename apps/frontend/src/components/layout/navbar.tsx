@@ -8,6 +8,7 @@ import { motion } from "framer-motion";
 import { Briefcase, ChevronDown, FolderKanban, LogOut, Menu, MessageSquare, Search, Settings, User, Users } from "lucide-react";
 
 import { cn } from "@/lib/utils";
+import { appPath } from "@/lib/site-domains";
 import { CANONICAL_CATEGORIES, categoryHref } from "@/lib/service-categories";
 import { discoveryNavigationForRole } from "@/lib/discovery-navigation";
 import { BrandLogo } from "@/components/common/brand-logo";
@@ -98,9 +99,10 @@ const NAV_ENTRIES: NavEntry[] = [
 
 type NavbarProps = {
   isAuthenticated?: boolean;
+  variant?: "default" | "landing";
 };
 
-export function Navbar({ isAuthenticated = false }: NavbarProps) {
+export function Navbar({ isAuthenticated = false, variant = "default" }: NavbarProps) {
   const pathname = usePathname();
   const { data: session } = useSession();
   const role = session?.user?.role;
@@ -116,10 +118,14 @@ export function Navbar({ isAuthenticated = false }: NavbarProps) {
   }, []);
 
   return (
-    <header className="fixed inset-x-0 top-3 z-50 px-2 min-[375px]:top-4 min-[375px]:px-4 sm:top-5 sm:px-6">
+    <header className={cn(
+      "fixed inset-x-0 top-3 z-50 px-2 min-[375px]:top-4 min-[375px]:px-4 sm:top-5 sm:px-6",
+      variant === "landing" && "lg:top-5 lg:px-0"
+    )}>
       <nav
         className={cn(
           "mx-auto grid max-w-345 grid-cols-[auto_1fr_auto] items-center gap-2 rounded-2xl border border-border bg-card/90 px-2.5 py-2 backdrop-blur-md transition-shadow duration-300 min-[375px]:gap-3 min-[375px]:px-3 min-[375px]:py-2.5 sm:px-4 lg:flex lg:h-18 lg:justify-between lg:px-6 lg:py-0",
+          variant === "landing" && "bg-white/95 lg:w-[90%] lg:max-w-none lg:rounded-full lg:border-white lg:px-7",
           scrolled
             ? "shadow-[0_8px_30px_-8px_rgba(20,21,43,0.16)]"
             : "shadow-[0_4px_20px_-6px_rgba(20,21,43,0.08)]"
@@ -142,7 +148,7 @@ export function Navbar({ isAuthenticated = false }: NavbarProps) {
                 <NavigationMenuItem key={entry.label}>
                   {entry.items ? (
                     <>
-                      <NavigationMenuTrigger className="bg-transparent text-sm font-medium text-foreground/75 hover:text-foreground data-popup-open:text-foreground">
+                      <NavigationMenuTrigger className={cn("bg-transparent text-sm font-medium text-foreground/75 hover:text-foreground data-popup-open:text-foreground", variant === "landing" && "text-base")}>
                         {entry.label}
                       </NavigationMenuTrigger>
                       <NavigationMenuContent>
@@ -175,6 +181,7 @@ export function Navbar({ isAuthenticated = false }: NavbarProps) {
                       closeOnClick
                       className={cn(
                         "group relative flex h-9 items-center rounded-lg bg-transparent px-2.5 text-sm font-medium text-foreground/75 transition-colors hover:text-foreground data-active:bg-transparent data-active:hover:bg-transparent",
+                        variant === "landing" && "px-3.5 text-base",
                         isAuthenticated && "role-nav-hover",
                         pathname === entry.href && isAuthenticated && "role-nav-active"
                       )}
@@ -200,7 +207,7 @@ export function Navbar({ isAuthenticated = false }: NavbarProps) {
             className="flex lg:hidden"
           >
             <Button
-              render={<Link href={isAuthenticated ? "/dashboard" : "/auth/signup"} />}
+              render={<Link href={appPath(isAuthenticated ? "/dashboard" : "/auth/signup")} />}
               nativeButton={false}
               size="sm"
               className="min-h-11 rounded-full bg-primary px-3 text-xs font-semibold tracking-wide text-primary-foreground shadow-sm hover:bg-primary/90 min-[375px]:px-4"
@@ -242,7 +249,7 @@ export function Navbar({ isAuthenticated = false }: NavbarProps) {
           ) : (
             <>
               <Button
-                render={<Link href="/auth/login" />}
+                render={<Link href={appPath("/auth/login")} />}
                 nativeButton={false}
                 variant="ghost"
                 className="rounded-full text-foreground/75 hover:text-foreground"
@@ -255,9 +262,9 @@ export function Navbar({ isAuthenticated = false }: NavbarProps) {
                 transition={{ duration: 0.2 }}
               >
                 <Button
-                  render={<Link href="/auth/signup" />}
+                  render={<Link href={appPath("/auth/signup")} />}
                   nativeButton={false}
-                  className="rounded-full bg-primary px-5 text-primary-foreground shadow-md hover:bg-primary/90"
+                  className={cn("rounded-full bg-primary px-5 text-primary-foreground shadow-md hover:bg-primary/90", variant === "landing" && "h-11 px-6 shadow-none")}
                 >
                   Get Started
                 </Button>
@@ -418,7 +425,7 @@ function MobileMenu({
           </SheetClose>
 
           <SheetClose
-            render={<Link href={isAuthenticated ? "/dashboard" : "/auth/signup"} />}
+            render={<Link href={appPath(isAuthenticated ? "/dashboard" : "/auth/signup")} />}
             nativeButton={false}
             className={cn(
               buttonVariants({ size: "lg" }),
@@ -429,7 +436,7 @@ function MobileMenu({
           </SheetClose>
           {!isAuthenticated && (
             <SheetClose
-              render={<Link href="/auth/login" />}
+              render={<Link href={appPath("/auth/login")} />}
               nativeButton={false}
               className={cn(
                 buttonVariants({ variant: "outline", size: "lg" }),

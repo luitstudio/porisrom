@@ -1,4 +1,7 @@
 import Link from "next/link";
+import Image from "next/image";
+import { GeistSans } from "geist/font/sans";
+import styles from "./onboarding-v4.module.css";
 
 import { MobileStepHeader, SidebarNav } from "@/components/onboarding/sidebar-nav";
 import type { Step } from "@/lib/onboarding-types";
@@ -19,11 +22,11 @@ export function OnboardingDashboardShell({
   children,
 }: OnboardingDashboardShellProps) {
   return (
-    <div className="min-h-screen overflow-x-clip bg-background">
+    <div className={roleLabel === "Freelancer" ? `${styles.workspace} ${GeistSans.className}` : "min-h-screen overflow-x-clip bg-background"}>
       <header className="border-b border-border">
         <div className="mx-auto flex min-h-16 max-w-6xl items-center justify-between px-3 min-[375px]:px-4 sm:px-6 lg:px-8">
           <Link href="/" className="inline-flex min-h-11 items-center font-display text-lg font-semibold text-foreground">
-            Porisrom
+            {roleLabel === "Freelancer" ? <Image src="/images/brand/porisrom-logo.png" alt="Porisrom" width={120} height={28} className="h-auto w-28" /> : "Porisrom"}
           </Link>
         </div>
       </header>

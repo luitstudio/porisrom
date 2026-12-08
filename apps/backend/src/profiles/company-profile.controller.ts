@@ -10,6 +10,7 @@ import { RolesGuard } from "../auth/guards/roles.guard";
 import { CompanyDocumentService } from "./company-document.service";
 import { CompanyProfileService } from "./company-profile.service";
 import { UpdateCompanyProfileDto } from "./dto/update-company-profile.dto";
+import { ClientProfileDraftDto } from "./dto/client-profile-draft.dto";
 import { StorageMutation } from "../storage-maintenance/storage-mutation.decorator";
 
 @Controller("companies")
@@ -36,6 +37,20 @@ export class CompanyProfileController {
   @Roles("client")
   updateOwn(@CurrentUser() user: CurrentUserPayload, @Body() dto: UpdateCompanyProfileDto) {
     return this.companyProfileService.upsertOwn(user.userId, dto);
+  }
+
+  @Patch("me/draft")
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles("client")
+  saveDraft(@CurrentUser() user: CurrentUserPayload, @Body() dto: ClientProfileDraftDto) {
+    return this.companyProfileService.saveClientDraft(user.userId, dto);
+  }
+
+  @Post("me/complete-onboarding")
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles("client")
+  completeOnboarding(@CurrentUser() user: CurrentUserPayload) {
+    return this.companyProfileService.completeClientOnboarding(user.userId);
   }
 
   @Post("me/logo")

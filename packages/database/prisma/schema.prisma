@@ -34,6 +34,8 @@ model User {
   id                      String        @id @default(cuid())
   name                    String
   email                   String        @unique
+  // Nullable for existing accounts and incomplete onboarding drafts.
+  phone                   String?
   passwordHash            String
   role                    Role?
   status                  AccountStatus @default(active)
@@ -144,6 +146,8 @@ model FreelancerProfile {
 
   categories       FreelancerCategory[]
   skills           FreelancerSkill[]
+  customSkills     FreelancerCustomSkill[]
+  customProfessions FreelancerCustomProfession[]
   portfolioItems   PortfolioItem[]
   identityDocument IdentityDocument?
 }
@@ -166,6 +170,13 @@ model CompanyProfile {
   userId             String             @unique
   user               User               @relation(fields: [userId], references: [id])
   companyName        String
+  // Null is reserved for existing clients whose account type is unknown.
+  clientType         ClientProfileType?
+  businessCategory   String?
+  hiringPurpose      String?
+  contactPerson      String?
+  websiteUrl         String?
+  district           String?
   logoUrl            String?
   logoStorageId      String?
   about              String?
@@ -180,6 +191,11 @@ model CompanyProfile {
 
   categories CompanyCategory[]
   documents  CompanyDocument[]
+}
+
+enum ClientProfileType {
+  company
+  individual
 }
 
 enum CompanyDocumentType {
@@ -210,6 +226,7 @@ model Category {
   id   String @id @default(cuid())
   name String @unique
   slug String @unique
+  professionGroup String?
 
   freelancers FreelancerCategory[]
   companies   CompanyCategory[]
@@ -223,6 +240,29 @@ model Skill {
   category   Category? @relation(fields: [categoryId], references: [id])
 
   freelancers FreelancerSkill[]
+}
+
+// Owner-scoped skills are never included in the public skill catalogue.
+model FreelancerCustomSkill {
+  id                  String            @id @default(cuid())
+  freelancerProfileId String
+  freelancerProfile   FreelancerProfile @relation(fields: [freelancerProfileId], references: [id], onDelete: Cascade)
+  name                String
+  normalizedName      String
+  createdAt           DateTime          @default(now())
+
+  @@unique([freelancerProfileId, normalizedName])
+}
+
+model FreelancerCustomProfession {
+  id                  String            @id @default(cuid())
+  freelancerProfileId String
+  freelancerProfile   FreelancerProfile @relation(fields: [freelancerProfileId], references: [id], onDelete: Cascade)
+  name                String
+  normalizedName      String
+  createdAt           DateTime          @default(now())
+
+  @@unique([freelancerProfileId, normalizedName])
 }
 
 model FreelancerCategory {

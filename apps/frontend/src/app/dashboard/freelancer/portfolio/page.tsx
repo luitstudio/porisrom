@@ -38,5 +38,5 @@ export default async function PortfolioPage() {
     );
   }
 
-  return <PortfolioManager initialItems={items} />;
+  return <PortfolioManager initialItems={items} accessToken={session.accessToken} name={session.user.name ?? ""} />;
 }

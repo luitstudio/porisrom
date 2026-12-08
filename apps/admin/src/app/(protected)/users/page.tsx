@@ -5,6 +5,7 @@ import Link from "next/link";
 import { RowActions } from "./row-actions";
 
 type Profile = {
+  clientType?: "company" | "individual" | null;
   verificationStatus: string;
   isBadgeVerified: boolean;
   ratingAvg: number;
@@ -17,6 +18,7 @@ type AdminUserRow = {
   email: string;
   role: string | null;
   status: string;
+  isOnboarded?: boolean;
   createdAt: string;
   freelancerProfile: Profile | null;
   companyProfile: Profile | null;
@@ -79,12 +81,12 @@ export default async function UsersPage({
                 <tr key={user.id} style={{ borderBottom: "1px solid var(--border)" }}>
                   <td className="p-3">{user.name}</td>
                   <td className="p-3">{user.email}</td>
-                  <td className="p-3">{user.role ?? "—"}</td>
+                  <td className="p-3">{user.role === "client" ? `Client · ${user.companyProfile?.clientType ?? "legacy/unclassified"}` : user.role ?? "—"}</td>
                   <td className="p-3">{user.status}</td>
                   <td className="p-3">
                     {profile ? (
                       <span>
-                        {profile.verificationStatus}
+                        {user.role === "client" && user.companyProfile?.clientType && user.isOnboarded === false ? "Draft · not submitted" : profile.verificationStatus}
                         {profile.isBadgeVerified ? " · badge" : ""}
                       </span>
                     ) : (

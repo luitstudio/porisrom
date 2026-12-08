@@ -6,6 +6,7 @@ import { FreelancerProfileForm } from "@/components/dashboard/freelancer/freelan
 import { GoogleLinkSettingsCard } from "@/components/auth/google-link-settings-card";
 import { backendFetch } from "@/lib/backend-api";
 import type { TaxonomyItem } from "@/lib/onboarding-types";
+import styles from "./settings.module.css";
 
 export const metadata: Metadata = { title: "Profile settings — Porisrom" };
 
@@ -62,5 +63,5 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
     );
   }
 
-  return <><FreelancerProfileForm profile={data.profile} categories={data.categories} skills={data.skills} /><div className="mx-auto max-w-5xl px-4 pb-8 sm:px-6 lg:px-8"><GoogleLinkSettingsCard result={googleLink} /></div></>;
+  return <><FreelancerProfileForm profile={data.profile} categories={data.categories} skills={data.skills} /><div className={styles.google}><GoogleLinkSettingsCard result={googleLink} /></div></>;
 }

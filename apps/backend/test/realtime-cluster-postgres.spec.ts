@@ -1,6 +1,7 @@
 import { randomUUID, randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
-import { resolve } from "node:path";
+import { rm } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { createServer } from "node:net";
 import { spawn, type ChildProcess } from "node:child_process";
 import { PrismaClient } from "@porisrom/database";
@@ -18,6 +19,7 @@ describe.skipIf(!testUrl)("PostgreSQL sockets across two separate backend proces
   const namespace = `security-cluster-${randomUUID()}`;
   const accessSecret = randomBytes(48).toString("hex"); const refreshSecret = randomBytes(48).toString("hex");
   const sockets: Array<{ disconnect: () => void }> = [];
+  const privateDocuments = join(process.cwd(), "../../tmp", `security-cluster-documents-${namespace}`);
   const request = (base: string, path: string, token?: string, body?: object, method = body ? "POST" : "GET") => fetch(base + path, {
     method, headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) }, body: body ? JSON.stringify(body) : undefined,
   });
@@ -53,6 +55,7 @@ describe.skipIf(!testUrl)("PostgreSQL sockets across two separate backend proces
         ...process.env, NODE_ENV: "test", DATABASE_URL: testUrl, PORT: String(workerPort), HOST: "127.0.0.1",
         JWT_ACCESS_SECRET: accessSecret, JWT_REFRESH_SECRET: refreshSecret, SOCKET_ADAPTER: "postgres", SOCKET_CHANNEL_PREFIX: prefix,
         REALTIME_EXPECTED_INSTANCES: "2", CLOUDINARY_CLOUD_NAME: "", CLOUDINARY_API_KEY: "", CLOUDINARY_API_SECRET: "",
+        PRIVATE_DOCUMENT_UPLOAD_DIR: privateDocuments,
       } });
       child.stderr?.on("data", (chunk) => workerErrors.push(String(chunk).replaceAll(testUrl!, "[test-db]").replaceAll(accessSecret, "[redacted]").replaceAll(refreshSecret, "[redacted]")));
       children.push(child);
@@ -80,7 +83,7 @@ describe.skipIf(!testUrl)("PostgreSQL sockets across two separate backend proces
         await db.companyProfile.deleteMany({ where: { userId: users.client.id } });
         await db.authSession.deleteMany({ where: { userId: { in: ids } } }); await db.user.deleteMany({ where: { id: { in: ids } } });
       }
-    } finally { await db.$disconnect(); }
+    } finally { await db.$disconnect(); await rm(privateDocuments, { recursive: true, force: true }); }
   });
   it("logout through instance B disconnects an idle session connected to A and rejects reconnect", async () => {
     const session = await login("freelancer"); const socket = await connect(session.accessToken);

@@ -1,0 +1,30 @@
+.workspace {
+  --background: #fbf6f1;
+  --foreground: #101828;
+  --card: #fdf9f5;
+  --card-foreground: #101828;
+  --primary: #f33120;
+  --primary-foreground: #fafafa;
+  --secondary: #f4f4f5;
+  --secondary-foreground: #27272a;
+  --muted: #f4f4f5;
+  --muted-foreground: #71717a;
+  --accent: #fff0e9;
+  --accent-foreground: #951b13;
+  --border: #e4e4e7;
+  --input: #d4d4d8;
+  --ring: #71717a;
+  --font-display: inherit;
+  min-height: 100dvh;
+  overflow-x: clip;
+  color: var(--foreground);
+  background: var(--background);
+  -webkit-font-smoothing: antialiased;
+}
+.workspace :global([data-slot="card"]) { border: 1px solid var(--border); border-radius: .75rem; box-shadow: none; }
+.workspace :global([data-slot="card-title"]) { font-size: .9375rem; font-weight: 600; letter-spacing: -.01em; }
+.workspace :global(input), .workspace :global(textarea) { background: var(--card); }
+.workspace :global(h1), .workspace :global(h2), .workspace :global(h3) { font-family: inherit; }
+.workspace :global([data-slot="progress-indicator"]) { background: #8cdd00; }
+.workspace :global([data-slot="progress-track"]) { height: .5rem; background: #dedbd8; }
+:global(.dark) .workspace { --background: #171717; --foreground: #fafafa; --card: #202020; --card-foreground: #fafafa; --secondary: #292929; --secondary-foreground: #fafafa; --muted: #292929; --muted-foreground: #a1a1aa; --accent: #3a2520; --accent-foreground: #ffe3db; --border: #3f3f46; --input: #52525b; --ring: #a1a1aa; }

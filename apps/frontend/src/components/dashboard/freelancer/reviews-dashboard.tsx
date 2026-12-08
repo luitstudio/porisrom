@@ -2,19 +2,21 @@
 
 import * as React from "react";
 import { LoaderCircle, RefreshCw, Star } from "lucide-react";
+import Link from "next/link";
 
 import { getFreelancerReviewDashboardAction, type FreelancerReviewDashboard } from "@/app/reviews/actions";
-import { AppPageHeader } from "@/components/dashboard/app-page-header";
 import { StatePanel } from "@/components/dashboard/state-panel";
+import { NotificationBell } from "@/components/notifications/notification-bell";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import styles from "@/app/dashboard/freelancer/reviews/reviews.module.css";
 
 const cardClassName = "border-border bg-card shadow-[var(--shadow-subtle)]";
 const initials = (name: string) => name.trim().split(/\s+/).slice(0, 2).map((part) => part[0]).join("").toUpperCase();
 
-export function ReviewsDashboard({ initialData }: { initialData: FreelancerReviewDashboard }) {
+export function ReviewsDashboard({ initialData, accessToken, name }: { initialData: FreelancerReviewDashboard; accessToken: string; name: string }) {
   const [data, setData] = React.useState(initialData);
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
@@ -35,23 +37,19 @@ export function ReviewsDashboard({ initialData }: { initialData: FreelancerRevie
   }));
 
   return (
-    <main className="mx-auto w-full max-w-6xl px-3 py-5 min-[375px]:px-4 sm:px-6 sm:py-7 lg:px-8 lg:py-8">
+    <main className={styles.page}>
       <div className="flex min-w-0 flex-col gap-5 lg:gap-6">
-        <AppPageHeader
-          title="Reviews"
-          description="Client feedback from completed work."
-          action={<Button variant="outline" className="dark:!border-border dark:!bg-card dark:!text-foreground dark:hover:!bg-muted dark:hover:!text-foreground" onClick={() => void refresh()} disabled={loading}>{loading ? <LoaderCircle className="animate-spin" /> : <RefreshCw />} Refresh</Button>}
-        />
+        <header className={styles.header}><div><h1>Reviews</h1><p>Client feedback from completed work.</p></div><div className={styles.controls}><Button variant="outline" className={styles.refresh} onClick={() => void refresh()} disabled={loading}>{loading ? <LoaderCircle className="animate-spin" /> : <RefreshCw />} Refresh</Button><NotificationBell accessToken={accessToken} messagesHref="/dashboard/freelancer/messages" /><Link href="/dashboard/freelancer/settings" aria-label="Profile settings" className={styles.account}>{name.trim().charAt(0).toUpperCase() || "U"}</Link></div></header>
 
         {data.profileMissing ? (
           <StatePanel icon={Star} title="Profile unavailable" description="Finish setting up your freelancer profile before reviews can appear here." />
         ) : error ? (
           <StatePanel icon={Star} title="Reviews unavailable" description={error} action={<Button onClick={() => void refresh()}>Retry</Button>} />
         ) : data.ratingCount === 0 ? (
-          <StatePanel icon={Star} title="No reviews yet" description="Reviews will appear here after completed work is reviewed by a client." />
+          <section className={styles.empty}><svg className={styles.illustration} viewBox="0 0 160 130" fill="none" aria-hidden="true"><defs><linearGradient id="reviews-star" x1="0" y1="0" x2="1" y2="1"><stop stopColor="#e1d5ff"/><stop offset="1" stopColor="#a482f4"/></linearGradient></defs><rect x="25" y="25" width="105" height="77" rx="18" transform="rotate(-6 25 25)" fill="#ebe5fc"/><path d="m81 24 11 22 24 4-17 17 4 24-22-11-22 11 4-24-17-17 24-4 11-22Z" fill="url(#reviews-star)"/><path d="m126 17 3-9m7 17 8-6m-5 16 9-1" stroke="#ad89f5" strokeWidth="4" strokeLinecap="round"/></svg><h2>No reviews yet</h2><p>Reviews will appear here after completed work is reviewed by a client.</p><svg className={styles.wave} viewBox="0 0 800 120" preserveAspectRatio="none" aria-hidden="true"><path d="M0 50C130-20 220 50 370 83S650 95 800 30V120H0Z" fill="#f0eafa"/></svg></section>
         ) : (
           <>
-            <section className="grid min-w-0 gap-3 md:grid-cols-5">
+            <section className={`${styles.ratings} grid min-w-0 gap-3 md:grid-cols-5`}>
               <Card className={`${cardClassName} md:col-span-2`}>
                 <CardContent className="flex items-center gap-4">
                   <span className="flex size-11 shrink-0 items-center justify-center rounded-lg bg-accent text-accent-foreground"><Star className="size-5 fill-current" /></span>
@@ -81,7 +79,7 @@ export function ReviewsDashboard({ initialData }: { initialData: FreelancerRevie
               </Card>
             </section>
 
-            <section className="min-w-0">
+            <section className={`${styles.recent} min-w-0`}>
               <div className="mb-3">
                 <h2 className="font-heading text-card-title font-semibold text-foreground">Recent reviews</h2>
                 <p className="mt-1 text-metadata text-muted-foreground">Newest client feedback from completed work.</p>

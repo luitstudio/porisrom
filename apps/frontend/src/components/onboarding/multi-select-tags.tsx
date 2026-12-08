@@ -20,7 +20,9 @@ type MultiSelectTagsProps = {
   onChange: (values: string[]) => void;
   placeholder?: string;
   allowCustom?: boolean;
+  onCreate?: (name: string) => void;
   optionLabels?: Record<string, string>;
+  optionGroups?: Record<string, string>;
   popoverContentClassName?: string;
 };
 
@@ -30,7 +32,9 @@ export function MultiSelectTags({
   onChange,
   placeholder = "Select options",
   allowCustom = false,
+  onCreate,
   optionLabels = {},
+  optionGroups = {},
   popoverContentClassName,
 }: MultiSelectTagsProps) {
   const [open, setOpen] = React.useState(false);
@@ -52,9 +56,10 @@ export function MultiSelectTags({
   const canAddCustom =
     allowCustom &&
     trimmedSearch.length > 0 &&
-    !options.some((o) => o.toLowerCase() === trimmedSearch.toLowerCase()) &&
-    !selected.some((s) => s.toLowerCase() === trimmedSearch.toLowerCase());
+    !options.some((o) => (optionLabels[o] ?? o).toLowerCase() === trimmedSearch.toLowerCase()) &&
+    !selected.some((s) => (optionLabels[s] ?? s).toLowerCase() === trimmedSearch.toLowerCase());
 
+  const groups = [...new Set(options.map(option => optionGroups[option] ?? ""))];
   return (
     <div className="flex min-w-0 flex-col gap-2">
       <Popover open={open} onOpenChange={setOpen}>
@@ -62,7 +67,7 @@ export function MultiSelectTags({
           render={
             <button
               type="button"
-              className="flex min-h-11 w-full min-w-0 items-center justify-between gap-2 rounded-lg border border-input bg-transparent px-3 py-2 text-left text-sm outline-none transition-colors hover:bg-secondary/60 focus-visible:ring-3 focus-visible:ring-ring/50"
+              className="dropdown-trigger flex min-h-11 w-full min-w-0 items-center justify-between gap-2 rounded-xl border border-[#d5d8e0] bg-white px-4 py-2 text-left text-sm text-[#111] outline-none focus-visible:ring-2 focus-visible:ring-[#7d8491]"
               aria-label={selected.length === 0 ? placeholder : `${selected.length} selected`}
             />
           }
@@ -74,57 +79,26 @@ export function MultiSelectTags({
           </span>
           <ChevronDown className="size-4 text-muted-foreground" />
         </PopoverTrigger>
-        <PopoverContent className={cn("w-[min(18rem,calc(100vw-2rem))] p-0", popoverContentClassName)} align="start">
-          <Command shouldFilter={!allowCustom}>
+        <PopoverContent className={cn("dropdown-surface w-[min(var(--anchor-width),calc(100vw-2rem))] min-w-[min(18rem,calc(100vw-2rem))] rounded-2xl border border-[#dde0e6] bg-white p-2 text-[#111] shadow-[0_12px_30px_rgba(0,0,0,0.12)]", popoverContentClassName)} align="start" sideOffset={6}>
+          <Command className="dropdown-command" shouldFilter={!allowCustom}>
             <CommandInput
-              placeholder="Search..."
+              placeholder={`Search ${placeholder.replace(/^select\s+/i, "").toLowerCase()}...`}
               value={search}
               onValueChange={setSearch}
             />
             <CommandList>
               <CommandEmpty>No results found.</CommandEmpty>
-              <CommandGroup>
-                {options
-                  .filter((option) =>
-                    allowCustom
-                      ? option.toLowerCase().includes(search.toLowerCase())
-                      : true
-                  )
-                  .map((option) => {
-                    const isSelected = selected.includes(option);
-                    return (
-                      <CommandItem
-                        key={option}
-                        value={option}
-                        keywords={[optionLabels[option] ?? option]}
-                        onSelect={() => toggle(option)}
-                        className={cn("min-h-11", isSelected && "bg-accent")}
-                      >
-                        <span
-                          className={cn(
-                            "flex size-4 items-center justify-center rounded-sm border border-input",
-                            isSelected && "border-primary bg-primary text-primary-foreground"
-                          )}
-                        >
-                          {isSelected && <Check className="size-3" />}
-                        </span>
-                        {optionLabels[option] ?? option}
-                      </CommandItem>
-                    );
-                  })}
-                {canAddCustom && (
-                  <CommandItem
-                    value={trimmedSearch}
-                    onSelect={() => {
-                      onChange([...selected, trimmedSearch]);
-                      setSearch("");
-                    }}
-                  >
-                    <Plus className="size-3.5" />
-                    Add &quot;{trimmedSearch}&quot;
-                  </CommandItem>
-                )}
-              </CommandGroup>
+              {groups.map(group => <CommandGroup key={group || "all"} heading={group || undefined}>
+                {options.filter(option => (optionGroups[option] ?? "") === group).filter(option =>
+                  allowCustom ? `${optionLabels[option] ?? option} ${group}`.toLowerCase().includes(search.toLowerCase()) : true
+                ).map(option => {
+                  const isSelected = selected.includes(option);
+                  return <CommandItem key={option} value={option} keywords={[optionLabels[option] ?? option, group]} onSelect={() => toggle(option)} className={cn("min-h-11", isSelected && "dropdown-selected")}>
+                    <span className="min-w-0 flex-1 break-words">{optionLabels[option] ?? option}</span>{isSelected && <Check className="size-4 text-[#111]" aria-label="Selected" />}
+                  </CommandItem>;
+                })}
+              </CommandGroup>)}
+              {canAddCustom && <CommandGroup><CommandItem value={trimmedSearch} onSelect={() => { if (onCreate) onCreate(trimmedSearch); else onChange([...selected, trimmedSearch]); setSearch(""); }}><Plus className="size-3.5" />Add &quot;{trimmedSearch}&quot;</CommandItem></CommandGroup>}
             </CommandList>
           </Command>
         </PopoverContent>
@@ -135,7 +109,7 @@ export function MultiSelectTags({
           {selected.map((value) => (
             <span
               key={value}
-              className="flex min-h-9 min-w-0 max-w-full items-center gap-1 rounded-full bg-accent py-1 pl-3 pr-1 text-xs font-medium text-accent-foreground"
+              className="flex min-h-9 min-w-0 max-w-full items-center gap-1 rounded-full bg-[#eceef1] py-1 pl-3 pr-1 text-xs font-medium text-[#111]"
             >
               <span className="min-w-0 truncate">{optionLabels[value] ?? value}</span>
               <button

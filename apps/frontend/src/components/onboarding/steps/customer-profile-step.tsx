@@ -60,6 +60,7 @@ export function CustomerProfileStep({
       </BentoCard>
 
       <BentoCard title="Company information" icon={FileText} span="2">
+        <div className="flex flex-col gap-1.5"><label htmlFor="client-phone" className="text-xs font-medium">Phone number</label><Input id="client-phone" type="tel" autoComplete="tel" value={value.phone} onChange={(event) => patch({ phone: event.target.value })} placeholder="+91 98765 43210" className="min-h-11" /><p className="text-xs text-muted-foreground">Required to finish setup.</p></div>
         <div className="flex flex-col gap-1.5">
           <label htmlFor="company-name" className="text-xs font-medium text-foreground">
             Company name

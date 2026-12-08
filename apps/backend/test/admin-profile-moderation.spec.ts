@@ -24,7 +24,7 @@ describe("admin profile moderation detail", () => {
     expect(Reflect.getMetadata(ROLES_KEY, AdminController)).toEqual(["admin"]);
   });
 
-  it("returns a pending freelancer profile without sensitive account fields", async () => {
+  it("returns a pending freelancer profile with reviewer contact fields but no password", async () => {
     const persisted = {
       id: "user-1", name: "Demo Freelancer", role: "freelancer", status: "active", isOnboarded: true,
       freelancerProfile: {
@@ -41,13 +41,13 @@ describe("admin profile moderation detail", () => {
 
     expect(result.profile.verificationStatus).toBe("pending");
     expect(result).not.toHaveProperty("passwordHash");
-    expect(result).not.toHaveProperty("email");
+    expect(result).toHaveProperty("email");
     const select = findUnique.mock.calls[0]?.[0]?.select;
     expect(select).not.toHaveProperty("passwordHash");
-    expect(select).not.toHaveProperty("email");
+    expect(select).toHaveProperty("email", true);
   });
 
-  it("returns a pending company profile without sensitive account fields", async () => {
+  it("returns a pending company profile with reviewer contact fields but no password", async () => {
     const persisted = {
       id: "user-2", name: "Demo Client", role: "client", status: "active", isOnboarded: true,
       freelancerProfile: null,
@@ -64,7 +64,7 @@ describe("admin profile moderation detail", () => {
     expect(result).not.toHaveProperty("passwordHash");
     const select = findUnique.mock.calls[0]?.[0]?.select;
     expect(select).not.toHaveProperty("passwordHash");
-    expect(select).not.toHaveProperty("email");
+    expect(select).toHaveProperty("email", true);
   });
 
   it("rejects a user without a reviewable profile", async () => {
