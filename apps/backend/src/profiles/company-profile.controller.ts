@@ -57,7 +57,7 @@ export class CompanyProfileController {
   @StorageMutation()
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles("client")
-  @UseInterceptors(FileInterceptor("photo", { limits: { fileSize: 2 * 1024 * 1024 + 1 } }))
+  @UseInterceptors(FileInterceptor("photo", { limits: { fileSize: 2 * 1024 * 1024 } }))
   uploadLogo(@CurrentUser() user: CurrentUserPayload, @UploadedFile() file?: Express.Multer.File) {
     return this.companyProfileService.uploadLogo(user.userId, file);
   }
@@ -76,7 +76,7 @@ export class CompanyProfileController {
   @UseInterceptors(FileFieldsInterceptor([
     { name: "certificate", maxCount: 1 },
     { name: "aadhaar", maxCount: 4 },
-  ], { limits: { fileSize: 1024 * 1024 + 1, files: 5 } }))
+  ], { limits: { fileSize: 1024 * 1024, files: 5 } }))
   uploadDocuments(
     @CurrentUser() user: CurrentUserPayload,
     @UploadedFiles() files?: { certificate?: Express.Multer.File[]; aadhaar?: Express.Multer.File[] },
