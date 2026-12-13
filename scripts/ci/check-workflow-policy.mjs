@@ -3,7 +3,7 @@
 //
 // Enforces: every external action pinned to a full commit SHA (with a version comment), explicit
 // top-level `permissions`, top-level `concurrency`, a `timeout-minutes` on every job, and no
-// `pull_request_target` / `write-all` / `secrets: inherit`. Does not touch the network.
+// `pull_request_target` / `write-all` / any `write` permission / `secrets: inherit`. Does not touch the network.
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
@@ -25,6 +25,7 @@ for (const file of files) {
       else if (!ref.startsWith("./") && !/#\s*v\d/.test(rest)) fail(`line ${index + 1}: pinned action needs a '# vX.Y.Z' comment so Dependabot can update it: ${ref}`);
     }
     if (/pull_request_target/.test(line) && !/^\s*#/.test(line)) fail(`line ${index + 1}: pull_request_target is not allowed`);
+    if (/^\s+[a-z-]+:\s*write\s*(#.*)?$/.test(line)) fail(`line ${index + 1}: write permission is not allowed (read-only workflow): ${line.trim()}`);
     if (/permissions:\s*write-all/.test(line) || /secrets:\s*inherit/.test(line)) fail(`line ${index + 1}: forbidden broad permission/secret inheritance`);
   });
 
