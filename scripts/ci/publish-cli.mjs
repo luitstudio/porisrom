@@ -6,11 +6,14 @@
 //   hygiene           fail if a tracked file looks like a secret/key/env file
 //   build-args        print the build arguments and tags for one target (TARGET env)
 //   manifest          assemble and validate the release manifest from digest files
-//   env-file          render the Compose image env file from a manifest
+//   env-file          render the Compose image env file from a verified manifest
+//   verify-manifest   validate a release manifest (offline); --sha256 pins its hash, --check-run also proves the
+//                     publishing workflow run succeeded (needs GITHUB_TOKEN with actions: read)
+import { createHash } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { dirname, join } from "node:path";
-import { buildArgsFor, buildManifest, imageName, renderImageEnv, tagsFor, validateInputs, verifyCiGate } from "./publish-lib.mjs";
+import { buildArgsFor, buildManifest, checkPublishRun, imageName, renderImageEnv, tagsFor, validateInputs, verifyCiGate, verifyManifest } from "./publish-lib.mjs";
 
 const env = process.env;
 const [command, ...rest] = process.argv.slice(2);
@@ -18,6 +21,12 @@ const option = (name) => { const i = rest.indexOf(name); return i === -1 ? undef
 const fail = (title, problems) => { for (const p of problems) console.error(`::error title=${title}::${p}`); process.exit(1); };
 const summary = (text) => { if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, text + "\n"); console.log(text); };
 const need = (name) => { if (!env[name]) fail("Configuration", [`${name} is not set`]); return env[name]; };
+
+const githubFetch = (token) => async (path) => {
+  const response = await fetch(`https://api.github.com${path}`, { headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28" } });
+  if (!response.ok) throw new Error(`GitHub API ${response.status} for ${path.split("?")[0]}`);
+  return response.json();
+};
 
 if (command === "validate-inputs") {
   const problems = validateInputs({
@@ -30,12 +39,7 @@ if (command === "validate-inputs") {
     `- Environment: \`${env.INPUT_ENVIRONMENT}\``, `- BACKEND_URL (baked at build): \`${env.INPUT_BACKEND_URL}\``,
     `- NEXT_PUBLIC_BACKEND_URL (baked into browser bundle): \`${env.INPUT_PUBLIC_BACKEND_URL}\``, `- Semantic version tag: ${env.INPUT_SEMVER ? `\`${env.INPUT_SEMVER}\`` : "none"}`, `- \`latest\` tag: never published`].join("\n"));
 } else if (command === "ci-gate") {
-  const token = need("GITHUB_TOKEN");
-  const fetchJson = async (path) => {
-    const response = await fetch(`https://api.github.com${path}`, { headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28" } });
-    if (!response.ok) throw new Error(`GitHub API ${response.status} for ${path.split("?")[0]}`);
-    return response.json();
-  };
+  const fetchJson = githubFetch(need("GITHUB_TOKEN"));
   const result = await verifyCiGate({ fetchJson, repository: need("GITHUB_REPOSITORY"), sha: need("INPUT_SOURCE_SHA") });
   if (!result.ok) fail("CI gate", result.problems);
   summary(`### CI gate passed\n\nEvery required job succeeded for \`${env.INPUT_SOURCE_SHA}\` in [run ${result.runId}](${result.url}).`);
@@ -74,7 +78,23 @@ if (command === "validate-inputs") {
 } else if (command === "env-file") {
   const manifest = JSON.parse(readFileSync(option("--manifest"), "utf8"));
   writeFileSync(option("--out"), renderImageEnv(manifest));
+} else if (command === "verify-manifest") {
+  const file = option("--manifest");
+  const bytes = readFileSync(file);
+  const expectedHash = option("--sha256");
+  const actualHash = createHash("sha256").update(bytes).digest("hex");
+  const problems = [];
+  if (expectedHash && expectedHash.toLowerCase() !== actualHash) problems.push(`manifest SHA-256 is ${actualHash}, expected ${expectedHash.toLowerCase()}`);
+  let manifest;
+  try { manifest = JSON.parse(bytes.toString("utf8")); } catch { fail("Manifest verification", ["manifest is not valid JSON"]); }
+  problems.push(...verifyManifest(manifest));
+  if (problems.length === 0 && rest.includes("--check-run")) {
+    const result = await checkPublishRun({ fetchJson: githubFetch(need("GITHUB_TOKEN")), manifest });
+    problems.push(...result.problems);
+  }
+  if (problems.length) fail("Manifest verification", problems);
+  console.log(`manifest OK: 7 images, source ${manifest.source.sha}, environment ${manifest.build.environment}, sha256 ${actualHash}${rest.includes("--check-run") ? ", publishing run verified" : " (offline checks only)"}`);
 } else {
-  console.error("Usage: publish-cli.mjs validate-inputs | ci-gate | hygiene | build-args | manifest | env-file");
+  console.error("Usage: publish-cli.mjs validate-inputs | ci-gate | hygiene | build-args | manifest | env-file | verify-manifest");
   process.exit(2);
 }

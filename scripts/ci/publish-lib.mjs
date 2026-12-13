@@ -111,7 +111,8 @@ export function buildManifest({ owner, repository, sha, ref, environment, semver
 
 /** Renders the Compose env file that feeds deploy/compose.production.images.yml (digest references only). */
 export function renderImageEnv(manifest) {
-  if (manifest?.status !== "complete" || manifest.images?.length !== TARGETS.length) throw new Error("refusing to render an env file from an incomplete manifest");
+  const problems = verifyManifest(manifest);
+  if (problems.length) throw new Error(`refusing to render an env file from an invalid or incomplete manifest: ${problems.join("; ")}`);
   return [
     "# Generated from the release manifest. Digest references are immutable; do not edit by hand.",
     `# source ${manifest.source.sha} | environment ${manifest.build.environment} | generated ${manifest.generatedAt}`,
@@ -148,4 +149,67 @@ export async function verifyCiGate({ fetchJson, repository, sha }) {
     problems.push(`run ${run.id}: required jobs not successful: ${bad.map((n) => `${n} (${byName.get(n) ?? "missing"})`).join(", ")}`);
   }
   return { ok: false, problems };
+}
+
+/**
+ * Offline validation of a release manifest. A deployment MUST pass this (and the publishing-run check) before
+ * any image reference is used; image tags alone never authorize anything. Returns a list of problems.
+ */
+export function verifyManifest(manifest) {
+  const problems = [];
+  if (!manifest || typeof manifest !== "object") return ["manifest is not an object"];
+  if (manifest.schemaVersion !== 1) problems.push(`unsupported schemaVersion ${manifest.schemaVersion}`);
+  if (manifest.status !== "complete") problems.push(`status is '${manifest.status}', expected 'complete'`);
+  const sha = manifest.source?.sha, repository = manifest.source?.repository;
+  if (!SHA_RE.test(sha ?? "")) problems.push("source.sha must be a full 40-character commit SHA");
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository ?? "")) problems.push("source.repository is missing or malformed");
+  const environment = manifest.build?.environment;
+  if (!ENVIRONMENTS.includes(environment)) problems.push(`build.environment must be one of ${ENVIRONMENTS.join(", ")}`);
+  for (const [key, name] of [["backendUrl", "build.backendUrl"], ["publicBackendUrl", "build.publicBackendUrl"]]) {
+    const problem = originProblem(manifest.build?.[key], name);
+    if (problem) problems.push(problem);
+  }
+  if (!manifest.workflow?.runId) problems.push("workflow.runId is missing");
+  const images = Array.isArray(manifest.images) ? manifest.images : [];
+  const seen = images.map((image) => image?.target).sort();
+  if (seen.join() !== [...TARGETS].sort().join()) problems.push(`images must be exactly [${[...TARGETS].sort().join(", ")}], found [${seen.join(", ")}]`);
+  const owner = String(repository ?? "").split("/")[0];
+  for (const image of images) {
+    if (!TARGETS.includes(image?.target)) continue;
+    const expectedName = imageName(owner, image.target);
+    if (image.name !== expectedName) problems.push(`${image.target}: name '${image.name}' is not '${expectedName}'`);
+    if (!DIGEST_RE.test(image.digest ?? "")) problems.push(`${image.target}: invalid digest`);
+    else if (image.reference !== `${image.name}@${image.digest}`) problems.push(`${image.target}: reference does not equal name@digest`);
+    if (SHA_RE.test(sha ?? "") && ENVIRONMENTS.includes(environment)) {
+      const expectedTags = tagsFor(image.target, { sha, environment, semver: manifest.semver || "" });
+      if (JSON.stringify(image.tags) !== JSON.stringify(expectedTags)) problems.push(`${image.target}: tags ${JSON.stringify(image.tags)} do not match the expected immutable tags`);
+    }
+    if ((image.tags ?? []).some((t) => /^latest/.test(t))) problems.push(`${image.target}: must not carry a latest tag`);
+  }
+  return problems;
+}
+
+export const REQUIRED_PUBLISH_JOBS = [
+  "Trust gate", ...TARGETS.map((t) => `Publish (${t})`), ...TARGETS.map((t) => `Scan (${t})`),
+  "Manifest and immutable tags", "Release status",
+];
+
+/**
+ * Online check that the manifest was produced by a COMPLETED, SUCCESSFUL run of this repository's publishing
+ * workflow for the same commit, in which every required job succeeded.
+ */
+export async function checkPublishRun({ fetchJson, manifest }) {
+  const repository = manifest.source.repository, runId = manifest.workflow.runId;
+  const run = await fetchJson(`/repos/${repository}/actions/runs/${runId}`);
+  const problems = [];
+  if (run.path !== ".github/workflows/publish-images.yml") problems.push(`run ${runId} is not the publishing workflow (${run.path})`);
+  if (run.event !== "workflow_dispatch") problems.push(`run ${runId} was triggered by '${run.event}', expected workflow_dispatch`);
+  if (run.status !== "completed" || run.conclusion !== "success") problems.push(`run ${runId} is ${run.status}/${run.conclusion}, expected completed/success`);
+  if (run.head_sha !== manifest.source.sha) problems.push(`run ${runId} built ${String(run.head_sha).slice(0, 12)}, manifest says ${manifest.source.sha.slice(0, 12)}`);
+  if (run.head_repository?.full_name !== repository) problems.push(`run ${runId} did not run in ${repository}`);
+  const { jobs = [] } = await fetchJson(`/repos/${repository}/actions/runs/${runId}/jobs?per_page=100`);
+  const byName = new Map(jobs.map((job) => [job.name, job.conclusion]));
+  const bad = REQUIRED_PUBLISH_JOBS.filter((name) => byName.get(name) !== "success");
+  if (bad.length) problems.push(`required jobs not successful: ${bad.map((n) => `${n} (${byName.get(n) ?? "missing"})`).join(", ")}`);
+  return { ok: problems.length === 0, problems, url: run.html_url };
 }
