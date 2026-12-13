@@ -1,0 +1,383 @@
+#!/usr/bin/env bash
+# Root-owned Porisrom deployment entrypoint. NOT applied by this repository: an operator installs a reviewed copy
+# at /usr/local/sbin/porisrom-deploy-entrypoint (root:root 0755). See docs/deploy/SSH-DEPLOY-ACCESS.md.
+#
+# Invoked only as:  sudo -n /usr/local/sbin/porisrom-deploy-entrypoint <staging|production>
+# from the forced command of a dedicated SSH key (the environment is fixed by that key, never by the caller).
+# stdin = ONE request line (strict grammar, validated here) followed, for `deploy`, by a tar bundle.
+# Nothing the caller sends is ever evaluated as shell text, used as a path, or passed to Docker unvalidated.
+#
+# Never: runs a migration automatically beyond an explicit request, reverses a migration, deletes a volume,
+# prints an environment file, or puts the deploy user in the docker group.
+set -Eeuo pipefail
+umask 027
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+unset BASH_ENV ENV CDPATH IFS
+
+readonly NAMESPACE='ghcr.io/luitstudio/porisrom-'
+readonly STATE_ROOT=/var/lib/porisrom/deployments
+readonly RELEASE_ROOT=/opt/porisrom/releases
+readonly ENV_DIR=/etc/porisrom
+readonly BACKUP_SETS=/opt/porisrom/backups/sets
+readonly LOCK_FILE=/var/lock/porisrom-deploy.lock
+readonly SMOKE=/usr/local/lib/porisrom/porisrom-smoke.sh
+readonly MAX_BUNDLE_BYTES=1048576
+readonly MIN_FREE_DISK_KIB=10485760            # 10 GiB free for pulls and layers
+readonly RECOVERY_MAX_AGE_HOURS=30
+readonly BUNDLE_ALLOWLIST='release-manifest.json release.images.env release.meta compose.production.yml compose.production.images.yml compose.vps-staging.yml migration-role-shell-bootstrap.sql'
+readonly IMAGE_VARS='PORISROM_BACKEND_IMAGE PORISROM_FRONTEND_IMAGE PORISROM_ADMIN_IMAGE PORISROM_MIGRATE_IMAGE PORISROM_ADMISSION_IMAGE PORISROM_VERIFIER_IMAGE PORISROM_FINALIZER_IMAGE'
+readonly RECOVERY_RE='[0-9]{8}T[0-9]{6}Z-(daily|weekly|monthly)'
+
+log() { printf '[porisrom-deploy] %s\n' "$*"; }
+die() { printf '[porisrom-deploy] ERROR: %s\n' "$*" >&2; exit "${2:-1}"; }
+
+# ---------------------------------------------------------------- pure validation (unit-tested)
+
+# parse_header <line>: sets VERB and request fields, or returns 1. Grammar is exact; anything else is rejected.
+parse_header() {
+  local line=$1
+  VERB=''; R_SHA=''; R_MANIFEST=''; R_BUNDLE=''; R_RUN=''; R_MIGRATIONS=0; R_RECOVERY=''; R_ACCEPT=0; R_STAGING=''
+  if [[ $line =~ ^v1\ (identify|status|smoke|rollback|staging-start|staging-stop)$ ]]; then
+    VERB=${BASH_REMATCH[1]}; return 0
+  fi
+  if [[ $line =~ ^v1\ deploy\ sha=([0-9a-f]{40})\ manifest=([0-9a-f]{64})\ bundle=([0-9a-f]{64})\ run=([0-9]{1,20})\ migrations=([01])\ recovery=(-|$RECOVERY_RE)\ accept=([01])\ staging=(-|[0-9]{1,20})$ ]]; then
+    VERB=deploy; R_SHA=${BASH_REMATCH[1]}; R_MANIFEST=${BASH_REMATCH[2]}; R_BUNDLE=${BASH_REMATCH[3]}; R_RUN=${BASH_REMATCH[4]}
+    R_MIGRATIONS=${BASH_REMATCH[5]}; R_RECOVERY=${BASH_REMATCH[6]}; R_ACCEPT=${BASH_REMATCH[8]}; R_STAGING=${BASH_REMATCH[9]}
+    return 0
+  fi
+  return 1
+}
+
+# validate_bundle_listing <env>: stdin = `tar -tvf` output. Only regular files with allowlisted base names.
+validate_bundle_listing() {
+  local line name seen=' ' count=0
+  while IFS= read -r line; do
+    [[ -n $line ]] || continue
+    [[ ${line:0:1} == - ]] || { echo "non-regular entry in bundle: ${line:0:1}"; return 1; }
+    name=${line##* }
+    [[ $name != */* && $name != .* && " $BUNDLE_ALLOWLIST " == *" $name "* ]] || { echo "unexpected bundle member '$name'"; return 1; }
+    [[ $seen != *" $name "* ]] || { echo "duplicate bundle member '$name'"; return 1; }
+    seen+="$name "; count=$((count + 1))
+  done
+  ((count > 0)) || { echo 'empty bundle'; return 1; }
+  for required in release-manifest.json release.images.env release.meta compose.production.yml compose.production.images.yml; do
+    [[ $seen == *" $required "* ]] || { echo "bundle is missing $required"; return 1; }
+  done
+}
+
+# validate_images_env <file> <sha-ignored>: exactly the seven digest-pinned variables; comments allowed.
+validate_images_env() {
+  local file=$1 line var seen=' ' pkg
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ -z $line || $line == \#* ]] && continue
+    if [[ $line =~ ^(PORISROM_[A-Z]+_IMAGE)=${NAMESPACE//./\\.}([a-z]+)@sha256:[0-9a-f]{64}$ ]]; then
+      var=${BASH_REMATCH[1]}; pkg=${BASH_REMATCH[2]}
+      [[ " $IMAGE_VARS " == *" $var "* ]] || { echo "unexpected variable $var"; return 1; }
+      [[ $var == "PORISROM_${pkg^^}_IMAGE" ]] || { echo "$var does not reference the matching package"; return 1; }
+      [[ $seen != *" $var "* ]] || { echo "duplicate $var"; return 1; }
+      seen+="$var "
+    else
+      echo 'image env contains a line that is not a digest-pinned image reference'; return 1
+    fi
+  done < "$file"
+  for var in $IMAGE_VARS; do [[ $seen == *" $var "* ]] || { echo "missing $var"; return 1; }; done
+}
+
+# classify_migration_status <file>: prints up_to_date | pending | failed | db_ahead | unknown from `prisma migrate status`.
+classify_migration_status() {
+  local f=$1
+  if grep -qiE 'failed to apply|P3009|P3018|migration.*failed|marked as rolled back' "$f"; then echo failed
+  elif grep -qiE 'not found locally|applied to the database but' "$f"; then echo db_ahead
+  elif grep -qiE 'have not yet been applied|Following migrations? .*not yet' "$f"; then echo pending
+  elif grep -qi 'Database schema is up to date' "$f"; then echo up_to_date
+  else echo unknown; fi
+}
+
+# env_value <file> <key>: last assignment of KEY in a dotenv-style file (value only, never logged).
+env_value() { awk -v key="$2" 'BEGIN{FS="="} $1==key {sub(/^[^=]*=/, ""); v=$0} END{print v}' "$1" | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'\$//"; }
+
+# check_isolation <production.env> <staging.env>: names (never values) of any shared secret/identity.
+check_isolation() {
+  local prod=$1 stag=$2 key a b problems=0
+  for key in POSTGRES_PASSWORD POSTGRES_DB POSTGRES_USER JWT_ACCESS_SECRET JWT_REFRESH_SECRET AUTH_SECRET AUTH_GOOGLE_ID AUTH_GOOGLE_SECRET GOOGLE_CLIENT_ID \
+    CLOUDINARY_CLOUD_NAME CLOUDINARY_API_KEY CLOUDINARY_API_SECRET SOCKET_CHANNEL_PREFIX VERIFIER_WORKER_ID FINALIZER_WORKER_ID VERIFIER_PRINCIPAL_ID \
+    VERIFIER_CERTIFICATE_FINGERPRINT BACKUP_COORDINATOR_MTLS_PROXY_TOKEN PORISROM_BACKUP_CANDIDATE_ROOT DATABASE_URL MIGRATION_DATABASE_URL \
+    ADMISSION_DATABASE_URL VERIFIER_DISPATCH_DATABASE_URL FINALIZER_DATABASE_URL ADMISSION_TLS_KEY_FILE ADMISSION_TLS_CERT_FILE ADMISSION_TLS_CLIENT_CA_FILE \
+    VERIFIER_TLS_KEY_FILE VERIFIER_TLS_CERT_FILE VERIFIER_TLS_CA_FILE VERIFIER_SIGNING_KEY_FILE; do
+    a=$(env_value "$stag" "$key"); b=$(env_value "$prod" "$key")
+    if [[ -z $a ]]; then echo "staging.env does not set $key"; problems=1
+    elif [[ $a == "$b" ]]; then echo "staging.env shares $key with production"; problems=1; fi
+  done
+  for key in FRONTEND_ORIGIN BACKEND_PUBLIC_URL BACKEND_URL NEXT_PUBLIC_BACKEND_URL AUTH_URL; do
+    a=$(env_value "$stag" "$key")
+    if [[ $a =~ ://(app|api|admin)\.porisrom\.com ]]; then echo "staging.env $key points at a production hostname"; problems=1; fi
+  done
+  [[ $(env_value "$stag" PORISROM_BACKUP_CANDIDATE_ROOT) == /opt/porisrom/staging-backups/* ]] || { echo 'staging PORISROM_BACKUP_CANDIDATE_ROOT must be below /opt/porisrom/staging-backups/'; problems=1; }
+  return "$problems"
+}
+
+# ---------------------------------------------------------------- environment-specific context
+
+setup_context() {
+  ENV_NAME=$1
+  [[ $ENV_NAME == staging || $ENV_NAME == production ]] || die "environment must be staging or production" 64
+  STATE="$STATE_ROOT/$ENV_NAME"; RELEASES="$RELEASE_ROOT/$ENV_NAME"; ENV_FILE="$ENV_DIR/$ENV_NAME.env"
+  if [[ $ENV_NAME == production ]]; then PROJECT=porisrom-production; MIN_AVAIL_KIB=1572864; else PROJECT=porisrom-staging; MIN_AVAIL_KIB=3774874; fi
+}
+
+# compose_for <release-dir>: fills COMPOSE with a fully pinned invocation (explicit env files and project name).
+compose_for() {
+  local dir=$1
+  COMPOSE=(docker compose --project-name "$PROJECT" --project-directory "$dir" --env-file "$ENV_FILE" --env-file "$dir/release.images.env"
+    --file "$dir/compose.production.yml" --file "$dir/compose.production.images.yml")
+  if [[ $ENV_NAME == staging ]]; then COMPOSE+=(--file "$dir/compose.vps-staging.yml"); fi
+}
+
+# ---------------------------------------------------------------- state and history
+
+history_append() { # status action release source_sha manifest recovery migrations_applied previous
+  local line
+  line=$(printf '{"ts":"%s","environment":"%s","action":"%s","status":"%s","release_id":"%s","source_sha":"%s","manifest_sha256":"%s","recovery_point":"%s","migrations_applied":%s,"previous_release":"%s"}' \
+    "$(date -u +%FT%TZ)" "$ENV_NAME" "$2" "$1" "$3" "$4" "$5" "$6" "$7" "$8")
+  install -d -m 0750 "$STATE"
+  printf '%s\n' "$line" >> "$STATE/history.jsonl"
+}
+
+emit_result() { # status release
+  printf 'RESULT {"status":"%s","environment":"%s","release_id":"%s"}\n' "$1" "$ENV_NAME" "${2:-}"
+}
+
+block() { # reason
+  printf '%s %s\n' "$(date -u +%FT%TZ)" "$1" > "$STATE/BLOCKED"
+  log "BLOCKED: $1"
+  log "Operator intervention required. Inspect $STATE/BLOCKED, the release history and the database before removing it."
+}
+
+require_unblocked() {
+  [[ -d $STATE ]] || die "no deployment state at $STATE: this environment was never initialised (first deployment is a manual runbook procedure)" 78
+  [[ -f $STATE/initialized ]] || die "$ENV_NAME is not marked initialized (see docs/deploy/FIRST-DEPLOYMENT.md)" 78
+  [[ ! -e $STATE/BLOCKED ]] || die "deployments are blocked: $(cat "$STATE/BLOCKED")" 75
+}
+
+# ---------------------------------------------------------------- preflight and checks
+
+preflight() {
+  local rel=$1 avail swap_total swap_free free_kib
+  [[ -f $ENV_FILE && $(stat -c '%U %a' "$ENV_FILE") == 'root 600' ]] || die "$ENV_FILE must exist, be owned by root and mode 600" 78
+  docker info >/dev/null 2>&1 || die 'the Docker daemon is not reachable' 69
+  docker compose version >/dev/null 2>&1 || die 'docker compose v2 is not available' 69
+  free_kib=$(df --output=avail -k /var/lib/docker | tail -n1 | tr -d ' ')
+  ((free_kib >= MIN_FREE_DISK_KIB)) || die "free disk ${free_kib} KiB is below the required ${MIN_FREE_DISK_KIB} KiB" 73
+  avail=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)
+  ((avail >= MIN_AVAIL_KIB)) || die "available memory ${avail} KiB is below the required ${MIN_AVAIL_KIB} KiB for $ENV_NAME" 73
+  swap_total=$(awk '/^SwapTotal:/{print $2}' /proc/meminfo); swap_free=$(awk '/^SwapFree:/{print $2}' /proc/meminfo)
+  if ((swap_total > 0 && (swap_total - swap_free) * 2 > swap_total)); then die 'swap is more than half used; refusing to deploy under memory pressure' 73; fi
+  compose_for "$rel"
+  "${COMPOSE[@]}" config --quiet >/dev/null || die 'Compose configuration failed validation (a required variable is missing or invalid)' 78
+  if [[ $ENV_NAME == staging ]]; then
+    local out
+    out=$(check_isolation "$ENV_DIR/production.env" "$ENV_FILE") || { printf '%s\n' "$out" >&2; die 'staging is not isolated from production' 78; }
+    local root; root=$(env_value "$ENV_FILE" PORISROM_BACKUP_CANDIDATE_ROOT); [[ -d $root ]] || die 'the staging backup candidate directory does not exist' 78
+  fi
+  log "preflight passed: disk ${free_kib} KiB free, memory ${avail} KiB available"
+}
+
+port_free() { ! ss -Hltn "sport = :$1" 2>/dev/null | grep -q .; }
+
+verify_recovery_point() {
+  local id=$1 dir="$BACKUP_SETS/$1" created now age_h
+  [[ $id =~ ^$RECOVERY_RE$ ]] || die 'recovery point id is malformed' 64
+  [[ -f $dir/INTEGRITY_VERIFIED && -f $dir/manifest.sha256 && -f $dir/metadata ]] || die "recovery point $id is not an integrity-verified set" 76
+  (cd "$dir" && sha256sum --check --status manifest.sha256) || die "recovery point $id fails its checksum manifest" 76
+  created=$(date -u -d "${id:0:4}-${id:4:2}-${id:6:2} ${id:9:2}:${id:11:2}:${id:13:2}" +%s) || die 'cannot parse recovery point time' 76
+  now=$(date -u +%s); age_h=$(((now - created) / 3600))
+  ((age_h <= RECOVERY_MAX_AGE_HOURS)) || die "recovery point $id is ${age_h}h old; the limit is ${RECOVERY_MAX_AGE_HOURS}h" 76
+  local rv; rv=$(find "$BACKUP_SETS" -mindepth 2 -maxdepth 2 -name RESTORE_VERIFIED -print -quit 2>/dev/null || true)
+  [[ -n $rv ]] || die 'no restore-verified recovery point exists: integrity alone is not recovery evidence' 76
+  log "recovery evidence accepted: $id (integrity verified, ${age_h}h old, a restore-verified set exists)"
+}
+
+migration_state() { # release-dir -> prints classification; raw output kept in $WORK/migrate-status.txt
+  compose_for "$1"
+  "${COMPOSE[@]}" --profile migration run --rm -T migrate migrate status >"$WORK/migrate-status.txt" 2>&1 || true
+  classify_migration_status "$WORK/migrate-status.txt"
+}
+
+verify_identity() { # release-dir
+  local dir=$1 svc var cid expected actual
+  compose_for "$dir"
+  for svc in backend:PORISROM_BACKEND_IMAGE frontend:PORISROM_FRONTEND_IMAGE admin:PORISROM_ADMIN_IMAGE admission:PORISROM_ADMISSION_IMAGE verifier:PORISROM_VERIFIER_IMAGE finalizer:PORISROM_FINALIZER_IMAGE; do
+    var=${svc#*:}; svc=${svc%%:*}
+    cid=$("${COMPOSE[@]}" --profile verifier --profile finalizer ps -q "$svc") ; [[ -n $cid ]] || { log "no container for $svc"; return 1; }
+    expected=$(docker image inspect --format '{{.Id}}' "$(env_value "$dir/release.images.env" "$var")") || return 1
+    actual=$(docker inspect --format '{{.Image}}' "$cid") || return 1
+    [[ $expected == "$actual" ]] || { log "$svc is not running the manifest image"; return 1; }
+  done
+  log 'release identity verified: all six services run the manifest digests'
+}
+
+workers_stable() { # release-dir; verifier/finalizer must still be running after a settle period
+  compose_for "$1"; sleep "${PORISROM_WORKER_SETTLE_SECONDS:-20}"
+  local svc cid state restarts
+  for svc in verifier finalizer; do
+    cid=$("${COMPOSE[@]}" --profile verifier --profile finalizer ps -q "$svc"); [[ -n $cid ]] || { log "$svc is not present"; return 1; }
+    state=$(docker inspect --format '{{.State.Status}}' "$cid"); restarts=$(docker inspect --format '{{.RestartCount}}' "$cid")
+    [[ $state == running && $restarts == 0 ]] || { log "$svc is $state with $restarts restarts"; return 1; }
+  done
+}
+
+start_release() { # release-dir
+  compose_for "$1"
+  # Callers run this inside an `if`, where `set -e` is inactive, so the steps are chained explicitly.
+  "${COMPOSE[@]}" up -d --wait --wait-timeout 300 postgres admission backend frontend admin \
+    && "${COMPOSE[@]}" --profile verifier --profile finalizer up -d --wait --wait-timeout 120 verifier finalizer
+}
+
+run_smoke() {
+  [[ -x $SMOKE ]] || { log "smoke script $SMOKE is not installed"; return 1; }
+  "$SMOKE" --env "$ENV_NAME" --mode local && "$SMOKE" --env "$ENV_NAME" --mode edge
+}
+
+verify_running() { start_release "$1" && workers_stable "$1" && verify_identity "$1" && run_smoke; }
+
+# ---------------------------------------------------------------- verbs
+
+cmd_identify() {
+  printf 'entrypoint_sha256=%s\n' "$(sha256sum "${BASH_SOURCE[0]}" | cut -d' ' -f1)"
+  printf 'smoke_sha256=%s\n' "$( [[ -f $SMOKE ]] && sha256sum "$SMOKE" | cut -d' ' -f1 || echo missing)"
+  printf 'environment=%s initialized=%s blocked=%s\n' "$ENV_NAME" "$([[ -f $STATE/initialized ]] && echo yes || echo no)" "$([[ -e $STATE/BLOCKED ]] && echo yes || echo no)"
+  printf 'current=%s\n' "$(readlink "$STATE/current" 2>/dev/null | xargs -r basename || echo none)"
+}
+
+cmd_status() {
+  cmd_identify
+  [[ -f $STATE/history.jsonl ]] && tail -n 5 "$STATE/history.jsonl" || true
+}
+
+cmd_smoke() { run_smoke; }
+
+cmd_deploy() {
+  local release_id rel previous='' applied=0 mstate
+  require_unblocked
+  mkdir -p "$RELEASES"; WORK=$(mktemp -d); trap 'rm -rf -- "$WORK"' EXIT
+  head -c $((MAX_BUNDLE_BYTES + 1)) > "$WORK/bundle.tar"
+  (($(stat -c %s "$WORK/bundle.tar") <= MAX_BUNDLE_BYTES)) || die 'bundle is too large' 65
+  [[ $(sha256sum "$WORK/bundle.tar" | cut -d' ' -f1) == "$R_BUNDLE" ]] || die 'bundle SHA-256 does not match the pinned value' 65
+  tar -tvf "$WORK/bundle.tar" | validate_bundle_listing || die 'bundle rejected' 65
+  release_id="$(date -u +%Y%m%dT%H%M%SZ)-${R_SHA:0:12}"; rel="$RELEASES/$release_id"
+  install -d -m 0750 "$rel"
+  tar -xf "$WORK/bundle.tar" --no-same-owner --no-same-permissions --no-overwrite-dir -C "$rel"
+  chmod 0640 "$rel"/*; chown -R root:root "$rel"
+  [[ $(sha256sum "$rel/release-manifest.json" | cut -d' ' -f1) == "$R_MANIFEST" ]] || die 'manifest SHA-256 does not match the pinned value' 65
+  validate_images_env "$rel/release.images.env" || die 'image environment file rejected' 65
+  grep -q "\"sha\": \"$R_SHA\"" "$rel/release-manifest.json" && grep -q "\"environment\": \"$ENV_NAME\"" "$rel/release-manifest.json" \
+    && grep -q '"status": "complete"' "$rel/release-manifest.json" || die 'manifest does not describe this commit, environment and a complete release' 65
+  local var ref
+  for var in $IMAGE_VARS; do ref=$(env_value "$rel/release.images.env" "$var"); grep -qF "\"reference\": \"$ref\"" "$rel/release-manifest.json" || die "manifest does not contain the reference for $var" 65; done
+  [[ $ENV_NAME == staging ]] || {
+    grep -qF "\"source_sha\":\"$R_SHA\"" "$STATE_ROOT/staging/history.jsonl" 2>/dev/null && grep -F "\"source_sha\":\"$R_SHA\"" "$STATE_ROOT/staging/history.jsonl" | grep -F '"action":"deploy"' | grep -qF '"status":"succeeded"' \
+      || die 'this commit has no successful staging deployment recorded on this server' 77
+    [[ $R_STAGING != - ]] || die 'production requires the staging run id' 64
+  }
+  preflight "$rel"
+  [[ -L $STATE/current ]] && previous=$(basename "$(readlink "$STATE/current")")
+  log "release $release_id (previous: ${previous:-none})"
+
+  compose_for "$rel"
+  log 'pulling images by digest'
+  for var in $IMAGE_VARS; do
+    ref=$(env_value "$rel/release.images.env" "$var"); docker pull --quiet "$ref" >/dev/null || die "could not pull $var (registry login or access problem)" 69
+    [[ $(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$ref") == "$R_SHA" ]] || die "$var was not built from $R_SHA" 65
+  done
+  "${COMPOSE[@]}" up -d --wait --wait-timeout 120 postgres >/dev/null
+
+  mstate=$(migration_state "$rel")
+  log "migration state: $mstate"
+  case $mstate in
+    up_to_date) ;;
+    pending)
+      [[ $R_MIGRATIONS == 1 ]] || { history_append blocked_pending_migrations deploy "$release_id" "$R_SHA" "$R_MANIFEST" - 0 "${previous:--}"; emit_result needs_migration_approval "$release_id"; die 'migrations are pending; re-dispatch with allow_migrations after reviewing them' 20; }
+      if [[ $ENV_NAME == production ]]; then [[ $R_RECOVERY != - ]] || die 'production migrations require a recovery point id' 76; verify_recovery_point "$R_RECOVERY"; fi
+      log 'applying migrations (explicit, forward-only)'
+      if "${COMPOSE[@]}" --profile migration run --rm -T migrate migrate deploy >"$WORK/migrate-deploy.txt" 2>&1; then applied=1; else
+        block "migration failed during release $release_id; the database may be partially migrated"
+        history_append migration_failed deploy "$release_id" "$R_SHA" "$R_MANIFEST" "$R_RECOVERY" 0 "${previous:--}"; emit_result blocked "$release_id"; exit 30; fi;;
+    failed) block "a failed migration is recorded in the database (found before release $release_id)"; emit_result blocked "$release_id"; exit 30;;
+    db_ahead) die 'the database has migrations this release does not know; refusing (roll forward with a newer release)' 31;;
+    *) die 'could not determine the migration state; refusing to continue' 32;;
+  esac
+
+  if verify_running "$rel"; then
+    [[ -n $previous ]] && ln -sfn "$RELEASES/$previous" "$STATE/previous"
+    ln -sfn "$rel" "$STATE/current"
+    history_append succeeded deploy "$release_id" "$R_SHA" "$R_MANIFEST" "$R_RECOVERY" "$applied" "${previous:--}"
+    emit_result succeeded "$release_id"; return 0
+  fi
+  log 'post-start verification failed'
+  if ((applied == 0)) && [[ -n $previous && -d $RELEASES/$previous ]] && [[ $(migration_state "$RELEASES/$previous") == up_to_date ]]; then
+    log "no schema change in this run and the previous release matches the database: restoring the previous images"
+    if verify_running "$RELEASES/$previous"; then
+      history_append rolled_back deploy "$release_id" "$R_SHA" "$R_MANIFEST" "$R_RECOVERY" 0 "$previous"; emit_result rolled_back "$release_id"; exit 40
+    fi
+  fi
+  block "release $release_id failed verification and the previous state could not be proven safe (migrations applied this run: $applied)"
+  history_append failed_blocked deploy "$release_id" "$R_SHA" "$R_MANIFEST" "$R_RECOVERY" "$applied" "${previous:--}"
+  emit_result blocked "$release_id"; exit 30
+}
+
+cmd_rollback() {
+  require_unblocked
+  [[ -L $STATE/previous && -L $STATE/current ]] || die 'there is no previous release to roll back to' 78
+  WORK=$(mktemp -d); trap 'rm -rf -- "$WORK"' EXIT
+  local target current; target=$(readlink -f "$STATE/previous"); current=$(readlink -f "$STATE/current")
+  [[ $target == "$RELEASES"/* && -d $target ]] || die 'previous release path is invalid' 78
+  preflight "$target"
+  # Image-only rollback is allowed ONLY when the target's own migration set matches the live schema exactly.
+  [[ $(migration_state "$target") == up_to_date ]] || { log "$(sed 's/^/  /' "$WORK/migrate-status.txt" | head -n 20)"; die 'schema compatibility with the previous release is not established; roll forward or restore from a verified recovery point under database-owner approval' 31; }
+  log "schema matches $(basename "$target"); restoring its images"
+  if verify_running "$target"; then
+    ln -sfn "$target" "$STATE/current"; ln -sfn "$current" "$STATE/previous"
+    history_append succeeded rollback "$(basename "$target")" "$(env_value "$target/release.meta" source_sha)" "$(sha256sum "$target/release-manifest.json" | cut -d' ' -f1)" - 0 "$(basename "$current")"
+    emit_result succeeded "$(basename "$target")"
+  else block "rollback to $(basename "$target") failed verification"; emit_result blocked "$(basename "$target")"; exit 30; fi
+}
+
+cmd_staging_start() {
+  [[ $ENV_NAME == staging ]] || die 'staging-start is only valid for the staging key' 64
+  require_unblocked
+  local cur; cur=$(readlink -f "$STATE/current") || die 'staging has no deployed release' 78
+  for p in 4400 3300 3301; do port_free "$p" || log "port $p is already bound (expected only if staging is already running)"; done
+  WORK=$(mktemp -d); trap 'rm -rf -- "$WORK"' EXIT
+  preflight "$cur"
+  verify_running "$cur" && emit_result succeeded "$(basename "$cur")"
+}
+
+cmd_staging_stop() {
+  [[ $ENV_NAME == staging ]] || die 'staging-stop is only valid for the staging key' 64
+  local cur; cur=$(readlink -f "$STATE/current") || die 'staging has no deployed release' 78
+  compose_for "$cur"
+  # `stop` keeps containers, volumes and networks. Data is never removed here.
+  "${COMPOSE[@]}" --profile verifier --profile finalizer stop
+  history_append stopped staging_stop "$(basename "$cur")" - - - 0 -
+  emit_result stopped "$(basename "$cur")"
+}
+
+main() {
+  (($# == 1)) || die 'usage: porisrom-deploy-entrypoint <staging|production>' 64
+  setup_context "$1"
+  [[ $EUID -eq 0 ]] || die 'must run as root through the approved sudo rule' 77
+  local header=''
+  IFS= read -r -t 10 -n 400 header || true
+  parse_header "$header" || die 'malformed request line' 64
+  if [[ $VERB != identify && $VERB != status ]]; then
+    install -d -m 0755 "$(dirname "$LOCK_FILE")"; exec 9>"$LOCK_FILE"
+    flock -n 9 || die 'another deployment or staging operation holds the server lock' 75
+  fi
+  case $VERB in
+    identify) cmd_identify;; status) cmd_status;; smoke) cmd_smoke;;
+    deploy) cmd_deploy;; rollback) cmd_rollback;;
+    staging-start) cmd_staging_start;; staging-stop) cmd_staging_stop;;
+  esac
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi

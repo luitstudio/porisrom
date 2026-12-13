@@ -1,0 +1,51 @@
+# On-demand staging for the shared Hostinger KVM 2, layered on the SAME production architecture
+# (PostgreSQL, admission, backend, verifier, finalizer, frontend, admin) so staging proves what production runs.
+#
+#   docker compose --project-name porisrom-staging --env-file /etc/porisrom/staging.env --env-file release.images.env \
+#     --file compose.production.yml --file compose.production.images.yml --file compose.vps-staging.yml <command>
+#
+# Isolation comes from four things that must all hold (the server entrypoint checks the first three):
+#   1. Project name `porisrom-staging`: every network and named volume (postgres data, public assets, private
+#      documents) is created as `porisrom-staging_<name>`, never `porisrom-production_<name>`.
+#   2. /etc/porisrom/staging.env shares no credential, identity, database, channel prefix, OAuth client, storage
+#      namespace, TLS/signing file or backup path with production.env (names are compared; values never printed).
+#   3. Distinct loopback ports 4400 (API), 3300 (marketplace), 3301 (admin). Nothing else is published; PostgreSQL,
+#      admission and the workers have no host port.
+#   4. Only digest-pinned images from a manifest published for environment `staging`.
+#
+# Resource ceilings below total 2080 MiB (production totals 3712 MiB). `restart: "no"` keeps staging on demand:
+# it never starts by itself after a reboot, and `stop` (never `down -v`) preserves staging data.
+name: porisrom-staging
+
+services:
+  postgres:
+    restart: "no"
+    mem_limit: 512m
+    cpus: 0.5
+  admission:
+    restart: "no"
+    mem_limit: 128m
+    cpus: 0.25
+  backend:
+    restart: "no"
+    ports: !override ["127.0.0.1:4400:4000"]
+    mem_limit: 512m
+    cpus: 0.75
+  verifier:
+    restart: "no"
+    mem_limit: 192m
+    cpus: 0.25
+  finalizer:
+    restart: "no"
+    mem_limit: 96m
+    cpus: 0.25
+  frontend:
+    restart: "no"
+    ports: !override ["127.0.0.1:3300:3000"]
+    mem_limit: 384m
+    cpus: 0.5
+  admin:
+    restart: "no"
+    ports: !override ["127.0.0.1:3301:3001"]
+    mem_limit: 256m
+    cpus: 0.25
