@@ -42,17 +42,16 @@ on:
         description: Production only. Numeric id of the successful staging "Deploy" run for the same commit.
         required: false
         type: string
+      signoff_run_id:
+        description: Production only. Numeric id of the "Staging sign-off" run (manual Google OAuth, admin and realtime checks) for that staging run.
+        required: false
+        type: string
       recovery_point_id:
         description: Production migrations only. Verified backup set id such as 20261201T021500Z-daily.
         required: false
         type: string
       allow_migrations:
         description: Allow applying pending Prisma migrations (forward-only). Production also requires recovery_point_id.
-        required: false
-        type: boolean
-        default: false
-      accept_rebuilt_shared_images:
-        description: Production only. Accept that backend/admission/verifier/finalizer/migrate images differ from the staging-tested digests.
         required: false
         type: boolean
         default: false
@@ -98,6 +97,7 @@ jobs:
           INPUT_PUBLISH_RUN_ID: ${{ inputs.publish_run_id }}
           INPUT_MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
           INPUT_STAGING_RUN_ID: ${{ inputs.staging_run_id }}
+          INPUT_SIGNOFF_RUN_ID: ${{ inputs.signoff_run_id }}
           INPUT_RECOVERY_POINT_ID: ${{ inputs.recovery_point_id }}
           INPUT_ALLOW_MIGRATIONS: ${{ inputs.allow_migrations }}
           INPUT_CONFIRM: ${{ inputs.confirm }}
@@ -127,13 +127,21 @@ jobs:
           path: staging-evidence
           run-id: ${{ inputs.staging_run_id }}
           github-token: ${{ github.token }}
-      - name: Require successful staging verification of the same commit (production)
+      - name: Download the operator sign-off (production)
+        if: inputs.action == 'deploy' && inputs.environment == 'production'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: staging-signoff
+          path: staging-signoff
+          run-id: ${{ inputs.signoff_run_id }}
+          github-token: ${{ github.token }}
+      - name: Require staging verification, sign-off and EXACT promoted digests (production)
         if: inputs.action == 'deploy' && inputs.environment == 'production'
         env:
           GITHUB_TOKEN: ${{ github.token }}
           INPUT_STAGING_RUN_ID: ${{ inputs.staging_run_id }}
-          INPUT_ACCEPT_REBUILT_SHARED_IMAGES: ${{ inputs.accept_rebuilt_shared_images }}
-        run: node scripts/ci/deploy-cli.mjs check-staging --manifest manifest/release-manifest.json --evidence staging-evidence/deploy-evidence.json
+          INPUT_SIGNOFF_RUN_ID: ${{ inputs.signoff_run_id }}
+        run: node scripts/ci/deploy-cli.mjs check-staging --manifest manifest/release-manifest.json --evidence staging-evidence/deploy-evidence.json --signoff staging-signoff/signoff.json
       - name: Assemble the server bundle
         id: bundle
         if: inputs.action == 'deploy'
@@ -172,7 +180,6 @@ jobs:
       INPUT_STAGING_RUN_ID: ${{ inputs.staging_run_id }}
       INPUT_RECOVERY_POINT_ID: ${{ inputs.recovery_point_id }}
       INPUT_ALLOW_MIGRATIONS: ${{ inputs.allow_migrations }}
-      INPUT_ACCEPT_REBUILT_SHARED_IMAGES: ${{ inputs.accept_rebuilt_shared_images }}
       BUNDLE_SHA256: ${{ needs.gate.outputs.bundle_sha256 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

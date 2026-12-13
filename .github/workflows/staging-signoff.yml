@@ -1,0 +1,86 @@
+# Operator sign-off of the MANUAL staging checks (Google OAuth, admin authentication, realtime and upload).
+# Production eligibility needs this sign-off in addition to the automated staging verification. The job runs in the
+# `staging-signoff` environment: configure required reviewers there (prevent self-review) so a second person
+# approves the attestation. This workflow deploys nothing and holds no secrets.
+name: Staging sign-off
+
+run-name: Staging sign-off ${{ inputs.source_sha }} (staging run ${{ inputs.staging_run_id }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Full 40-character commit SHA that was deployed to staging. Must equal the dispatched commit.
+        required: true
+        type: string
+      staging_run_id:
+        description: Numeric id of the successful staging "Deploy" run that you verified by hand.
+        required: true
+        type: string
+      google_oauth:
+        description: I signed in with Google on staging using the STAGING OAuth client, and the redirect and session cookie were correct.
+        required: true
+        type: boolean
+        default: false
+      admin_authentication:
+        description: I signed in to the staging admin site as an admin, and a non-admin was refused.
+        required: true
+        type: boolean
+        default: false
+      realtime_and_upload:
+        description: Realtime messaging connected and one upload succeeded through the staging proxy.
+        required: true
+        type: boolean
+        default: false
+      notes:
+        description: Optional notes (kept in the evidence, 500 characters).
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staging-signoff
+  cancel-in-progress: false
+
+jobs:
+  signoff:
+    name: Staging sign-off
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: staging-signoff
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24.11.0
+      - name: Download the staging deployment evidence
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: deploy-evidence-staging
+          path: staging-evidence
+          run-id: ${{ inputs.staging_run_id }}
+          github-token: ${{ github.token }}
+      - name: Verify the staging run and record the sign-off
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          INPUT_SOURCE_SHA: ${{ inputs.source_sha }}
+          INPUT_STAGING_RUN_ID: ${{ inputs.staging_run_id }}
+          INPUT_GOOGLE_OAUTH: ${{ inputs.google_oauth }}
+          INPUT_ADMIN_AUTHENTICATION: ${{ inputs.admin_authentication }}
+          INPUT_REALTIME_AND_UPLOAD: ${{ inputs.realtime_and_upload }}
+          INPUT_NOTES: ${{ inputs.notes }}
+        run: node scripts/ci/deploy-cli.mjs signoff --evidence staging-evidence/deploy-evidence.json --out signoff.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: staging-signoff
+          path: signoff.json
+          retention-days: 90
+          if-no-files-found: error

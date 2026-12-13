@@ -47,7 +47,7 @@ for (const file of files) {
     if (!/^    environment:[ \t]+\$\{\{ inputs\.environment \}\}[ \t]*$/m.test(text)) fail("the deploy job must run in the environment named by inputs.environment");
     if (/docker\/login-action|packages:\s*(read|write)|ghcr\.io/.test(text)) fail("the deploy workflow must hold no registry credential; the VPS pulls with its own read-only credential");
   }
-  if (file === "publish-images.yml" || file === "deploy.yml") {
+  if (["publish-images.yml", "deploy.yml", "staging-signoff.yml"].includes(file)) {
     // Trust boundary: publishing and deployment are manual-dispatch only; no push, PR, schedule or workflow_run triggers.
     const onBlock = text.match(/^on:\n((?:[ \t]+.*\n|\n)*)/m)?.[1] ?? "";
     const triggers = [...onBlock.matchAll(/^  ([a-z_]+):/gm)].map((m) => m[1]);

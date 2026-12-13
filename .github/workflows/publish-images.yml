@@ -17,6 +17,12 @@ name: Publish images
 #     leaves untagged digests and NO tags and NO manifest. Tags alone never authorize a deployment: a
 #     deployment must verify the manifest and the successful publishing run (publish-cli verify-manifest).
 #   * `latest` is never published. Existing tags are never moved.
+#
+# Promotion (production)
+#   * Production images are PROMOTED, not rebuilt: backend, migrate, admission, verifier and finalizer reuse the exact
+#     digests that a successful staging Deploy run verified and an operator signed off (verify-promotion). Only
+#     frontend and admin, which bake environment origins, are built for production, and their baked configuration
+#     is verified independently after the build. Promoted digests still pass the full image verification and the scan.
 on:
   workflow_dispatch:
     inputs:
@@ -45,6 +51,14 @@ on:
         description: Optional semantic version tag such as 4.0.1 (main or release/** branches only; no leading v).
         required: false
         type: string
+      staging_deploy_run_id:
+        description: Production only. Numeric id of the successful staging "Deploy" run whose shared-image digests are PROMOTED (not rebuilt).
+        required: false
+        type: string
+      staging_signoff_run_id:
+        description: Production only. Numeric id of the "Staging sign-off" run for that staging deployment.
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -68,6 +82,8 @@ jobs:
       INPUT_BACKEND_URL: ${{ inputs.backend_url }}
       INPUT_PUBLIC_BACKEND_URL: ${{ inputs.public_backend_url }}
       INPUT_SEMVER: ${{ inputs.semver }}
+      INPUT_STAGING_DEPLOY_RUN_ID: ${{ inputs.staging_deploy_run_id }}
+      INPUT_STAGING_SIGNOFF_RUN_ID: ${{ inputs.staging_signoff_run_id }}
       REPO_IS_FORK: ${{ github.event.repository.fork }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -84,6 +100,36 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: node scripts/ci/publish-cli.mjs ci-gate
+      - name: Validate promotion inputs
+        run: node scripts/ci/deploy-cli.mjs validate-promotion
+      - name: Download staging deployment evidence (production)
+        if: inputs.environment == 'production'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: deploy-evidence-staging
+          path: staging-evidence
+          run-id: ${{ inputs.staging_deploy_run_id }}
+          github-token: ${{ github.token }}
+      - name: Download the operator sign-off (production)
+        if: inputs.environment == 'production'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: staging-signoff
+          path: staging-signoff
+          run-id: ${{ inputs.staging_signoff_run_id }}
+          github-token: ${{ github.token }}
+      - name: Verify the staging-tested digests to promote (production)
+        if: inputs.environment == 'production'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/ci/deploy-cli.mjs verify-promotion --evidence staging-evidence/deploy-evidence.json --signoff staging-signoff/signoff.json --out promotion.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: inputs.environment == 'production'
+        with:
+          name: promotion
+          path: promotion.json
+          retention-days: 7
+          if-no-files-found: error
 
   publish:
     name: Publish (${{ matrix.target }})
@@ -114,6 +160,15 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24.11.0
+      - name: Download the verified promotion (production)
+        if: inputs.environment == 'production'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: promotion
+          path: promotion
+      - name: Decide whether this image is promoted or built
+        id: promo
+        run: node scripts/ci/deploy-cli.mjs promoted-digest --promotion promotion/promotion.json
       - name: Resolve image name and build arguments
         id: cfg
         run: |
@@ -127,6 +182,7 @@ jobs:
           password: ${{ github.token }}
       - name: Build and push by digest (SBOM and max-mode provenance attached)
         id: build
+        if: steps.promo.outputs.promoted != 'true'
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         env:
           DOCKER_BUILD_SUMMARY: "false"
@@ -153,7 +209,8 @@ jobs:
       - name: Verify the pushed image (non-root, no secrets, provenance, attestations)
         env:
           IMAGE_NAME: ${{ steps.cfg.outputs.name }}
-          DIGEST: ${{ steps.build.outputs.digest }}
+          DIGEST: ${{ steps.promo.outputs.promoted == 'true' && steps.promo.outputs.digest || steps.build.outputs.digest }}
+          PROMOTED: ${{ steps.promo.outputs.promoted }}
         run: |
           set -euo pipefail
           case "$DIGEST" in sha256:????????????????????????????????????????????????????????????????) ;; *) echo "::error::build produced no valid digest"; exit 1 ;; esac
@@ -174,7 +231,7 @@ jobs:
           mkdir -p digests
           printf '{"target":"%s","name":"%s","digest":"%s"}\n' "$TARGET" "$IMAGE_NAME" "$DIGEST" > "digests/digest-${TARGET}.json"
           {
-            echo "### Published (untagged) \`${TARGET}\`"
+            if [ "$PROMOTED" = true ]; then echo "### Promoted from staging (not rebuilt) \`${TARGET}\`"; else echo "### Published (untagged) \`${TARGET}\`"; fi
             echo ""
             echo "| Check | Result |"
             echo "|---|---|"
@@ -184,6 +241,28 @@ jobs:
             echo "| Credential-like Env | none |"
             echo "| Secret-like files under /app | none |"
             echo "| Attestation manifests (SBOM + provenance) | ${attestations} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify the baked build configuration (frontend and admin)
+        if: matrix.target == 'frontend' || matrix.target == 'admin'
+        env:
+          IMAGE_NAME: ${{ steps.cfg.outputs.name }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          image="${IMAGE_NAME}@${DIGEST}"
+          label="$(docker image inspect --format '{{index .Config.Labels "org.porisrom.environment"}}' "$image")"
+          [ "$label" = "$INPUT_ENVIRONMENT" ] || { echo "::error::environment label '$label' does not match '$INPUT_ENVIRONMENT'"; exit 1; }
+          host="${INPUT_PUBLIC_BACKEND_URL#https://}"; host="${host%%/*}"
+          [[ "$host" =~ ^[a-z0-9.-]+$ ]] || { echo "::error::unexpected API host '$host'"; exit 1; }
+          # Next.js writes build output under /app/apps/<target>/.next (standalone copy and static assets).
+          found="$(docker run --rm --entrypoint sh "$image" -c "grep -rIlF -e '$host' /app/apps/$TARGET/.next 2>/dev/null | head -n 3" || true)"
+          if [ "$TARGET" = frontend ] && [ -z "$found" ]; then echo "::error::the declared API origin ($host) is not present in the frontend browser/server bundles"; exit 1; fi
+          wrong="$(docker run --rm --entrypoint sh "$image" -c "grep -rIlF -e 'example.test' /app/apps/$TARGET/.next 2>/dev/null | head -n 3" || true)"
+          [ -z "$wrong" ] || { echo "::error::CI placeholder origin 'example.test' is baked into the image: $wrong"; exit 1; }
+          note="not applicable (the admin bundle does not inline the origin)"; [ -z "$found" ] || note=yes
+          {
+            echo "### Baked configuration verified \`${TARGET}\`"
+            echo "- environment label: \`$label\`; declared API host \`$host\` found in bundles: $note; placeholder origins: none"
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
