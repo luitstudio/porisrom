@@ -105,6 +105,12 @@ try {
   const env = testEnvironment(url);
   const requireDb = createRequire(join(repo, "packages/database/package.json"));
   const prisma = join(dirname(requireDb.resolve("prisma/package.json")), "build/index.js");
+  // A fresh cluster has none of the restricted runtime-role shells that later migrations GRANT to. Apply
+  // the same reviewed NOLOGIN-shell bootstrap that scripts/verify-release.mjs applies before migrating.
+  const { Client } = requireDb("pg");
+  const bootstrap = new Client({ connectionString: url });
+  await bootstrap.connect();
+  try { await bootstrap.query(await readFile(join(repo, "deploy/migration-role-shell-bootstrap.sql"), "utf8")); } finally { await bootstrap.end(); }
   await run(process.execPath, [prisma, "migrate", "deploy"], { cwd: join(repo, "packages/database"), env });
   await run(process.execPath, [prisma, "migrate", "status"], { cwd: join(repo, "packages/database"), env });
   await run(process.execPath, [prisma, "migrate", "diff", "--from-config-datasource", "--to-schema", "prisma/schema.prisma", "--exit-code"], { cwd: join(repo, "packages/database"), env });

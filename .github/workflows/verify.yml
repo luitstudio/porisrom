@@ -207,6 +207,8 @@ jobs:
       - name: Run storage-maintenance PostgreSQL harness
         id: harness
         run: |
+          # Without pipefail, `| tee` would hide a failing harness behind tee's exit status.
+          set -o pipefail
           mkdir -p tmp/ci
           node scripts/run-storage-maintenance-postgres-it.mjs 2>&1 | tee tmp/ci/storage-maintenance.log
       - name: Assert the storage suite ran (minimum 29 tests, zero failed, skipped or todo)
@@ -262,6 +264,8 @@ jobs:
       - name: Run backup-verifier security PostgreSQL harness
         id: harness
         run: |
+          # Without pipefail, `| tee` would hide a failing harness behind tee's exit status.
+          set -o pipefail
           mkdir -p tmp/ci
           node scripts/run-backup-verifier-security-harness.mjs 2>&1 | tee tmp/ci/backup-verifier-security.log
       - name: Assert the verifier-security suite ran (minimum 16 tests, zero failed, skipped or todo)
