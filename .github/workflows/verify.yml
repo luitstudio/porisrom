@@ -1,10 +1,14 @@
 name: Release verification
 
 # Trigger strategy
-#   push              main, release/**, feature/**, hotfix/**  (tag pushes never run this workflow)
-#   pull_request      any base branch. Same-repository PRs whose head branch is already covered by the
-#                     push filter are skipped by the `plan` job, so each commit is verified once.
-#                     Fork PRs and PRs from other branch names (for example dependabot/**) always run.
+#   pull_request      EVERY pull request runs the full pipeline against GitHub's proposed merge result
+#                     (refs/pull/N/merge). PR runs are never skipped.
+#   push              main, release/**, feature/**, hotfix/** (tag pushes never run this workflow).
+#                     To avoid verifying the same change twice, a push to a branch other than
+#                     main/release/** is deferred when an OPEN pull request exists for that branch
+#                     (the PR run is authoritative). If that lookup fails for any reason the push run
+#                     proceeds. Deferred runs skip every job including "CI result", so a deferral can
+#                     never show up as a passing aggregate.
 #   workflow_dispatch manual run of the full pipeline on the selected ref.
 on:
   push:
@@ -26,6 +30,9 @@ jobs:
     name: CI plan
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read # only to look up whether an open PR already covers a pushed branch
     outputs:
       run: ${{ steps.decide.outputs.run }}
     steps:
@@ -34,18 +41,24 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           REPO: ${{ github.repository }}
-          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          OWNER: ${{ github.repository_owner }}
+          REF_NAME: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           run=true
-          if [ "$EVENT" = "pull_request" ] && [ "$HEAD_REPO" = "$REPO" ]; then
-            case "$HEAD_REF" in
-              main|release/*|feature/*|hotfix/*) run=false ;;
+          if [ "$EVENT" = "push" ]; then
+            case "$REF_NAME" in
+              main|release/*) ;;
+              *)
+                if open="$(gh api -X GET "repos/$REPO/pulls" -f state=open -f head="$OWNER:$REF_NAME" --jq length)" && [ "${open:-}" -gt 0 ] 2>/dev/null; then
+                  run=false
+                fi
+                ;;
             esac
           fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
           if [ "$run" = "false" ]; then
-            echo "Skipped: the push run for \`$HEAD_REF\` already verifies this commit." >> "$GITHUB_STEP_SUMMARY"
+            echo "Push run deferred: an open pull request for \`$REF_NAME\` validates the merge result. No CI jobs ran here, and \"CI result\" is deliberately skipped, not passed." >> "$GITHUB_STEP_SUMMARY"
           fi
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         if: steps.decide.outputs.run == 'true'
@@ -164,7 +177,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   storage-maintenance-integration:
-    name: Storage maintenance integration (29 tests)
+    name: Storage maintenance integration
     needs: plan
     if: needs.plan.outputs.run == 'true'
     runs-on: ubuntu-latest
@@ -196,12 +209,12 @@ jobs:
         run: |
           mkdir -p tmp/ci
           node scripts/run-storage-maintenance-postgres-it.mjs 2>&1 | tee tmp/ci/storage-maintenance.log
-      - name: Assert exactly 29 tests ran and passed (no skips)
+      - name: Assert the storage suite ran (minimum 29 tests, zero failed, skipped or todo)
         if: ${{ !cancelled() && steps.harness.outcome != 'skipped' }}
-        run: node scripts/ci/assert-vitest-summary.mjs --log tmp/ci/storage-maintenance.log --label "Storage maintenance integration" --expect 29
+        run: node scripts/ci/assert-vitest-summary.mjs --log tmp/ci/storage-maintenance.log --label "Storage maintenance integration" --min 29 --suite test/storage-maintenance-postgres.spec.ts
 
   backup-verifier-security-integration:
-    name: Backup verifier security integration (16 tests)
+    name: Backup verifier security integration
     needs: plan
     if: needs.plan.outputs.run == 'true'
     runs-on: ubuntu-latest
@@ -251,9 +264,9 @@ jobs:
         run: |
           mkdir -p tmp/ci
           node scripts/run-backup-verifier-security-harness.mjs 2>&1 | tee tmp/ci/backup-verifier-security.log
-      - name: Assert exactly 16 tests ran and passed (no skips)
+      - name: Assert the verifier-security suite ran (minimum 16 tests, zero failed, skipped or todo)
         if: ${{ !cancelled() && steps.harness.outcome != 'skipped' }}
-        run: node scripts/ci/assert-vitest-summary.mjs --log tmp/ci/backup-verifier-security.log --label "Backup verifier security integration" --expect 16
+        run: node scripts/ci/assert-vitest-summary.mjs --log tmp/ci/backup-verifier-security.log --label "Backup verifier security integration" --min 16 --suite test/backup-verifier-postgres.spec.ts
       - name: Disposable containers (diagnostics on failure)
         if: failure()
         run: docker ps -a --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
@@ -274,8 +287,9 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24.11.0
-      # Audits the lockfile; no install is needed. Fails on critical production advisories or if the
-      # audit service cannot be reached. Lower severities and dev tooling are reported only.
+      # Audits the lockfile; no install is needed. Gate: production audit, fail on critical advisories
+      # or if the audit service cannot be reached. The full audit, lower severities and the
+      # development-only view are reported only.
       - name: Production dependency audit gate
         run: node scripts/ci/dependency-audit.mjs --fail-on critical
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -289,18 +303,17 @@ jobs:
   ci-result:
     name: CI result
     needs: [plan, verify, images, storage-maintenance-integration, backup-verifier-security-integration, dependency-security]
-    if: always()
+    # Runs whenever the pipeline was not deliberately deferred (including when `plan` itself failed, in
+    # which case outputs.run is empty and the strict check below fails). A deferred push run skips this job.
+    if: ${{ always() && needs.plan.outputs.run != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Require every job to have passed (or the run to be deliberately skipped)
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      # Every needed job must have finished with `success`; skipped, cancelled and failed all fail.
+      - name: Require every job to have succeeded
         env:
-          RESULTS: ${{ toJSON(needs) }}
-        run: |
-          echo "$RESULTS" | node -e '
-            const needs = JSON.parse(require("fs").readFileSync(0, "utf8"));
-            const planSkipped = needs.plan.outputs?.run === "false";
-            const bad = Object.entries(needs).filter(([, n]) => planSkipped ? !["success", "skipped"].includes(n.result) : n.result !== "success");
-            for (const [name, n] of Object.entries(needs)) console.log(`${n.result.padEnd(10)} ${name}`);
-            if (bad.length) { console.error("::error::Not all CI jobs passed: " + bad.map(([n]) => n).join(", ")); process.exit(1); }
-          '
+          NEEDS: ${{ toJSON(needs) }}
+        run: printf '%s' "$NEEDS" | node scripts/ci/aggregate-result.mjs
