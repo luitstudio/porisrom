@@ -112,16 +112,22 @@ Consequences:
 - OCI labels: title, description, source (links the package to this repository), revision, created, vendor, and
   `org.porisrom.environment`.
 
-### Vulnerability scanning options (not yet enabled)
+### Vulnerability scanning (Trivy, report-only)
 
-| Option | Notes |
-|---|---|
-| Trivy (`aquasecurity/trivy-action`), report-only | Needs an additional pinned action and downloads its database; base-image OS findings are outside our control, so gating on them blocks releases for reasons we cannot fix. Recommended first step: report only. |
-| Trivy / Grype gating on fixable CRITICAL | Fails only when a fix exists. Needs an agreed policy and an ignore-file process. |
-| GitHub dependency graph and Dependabot alerts | Already available at repository level; reads the lockfile, not image layers. |
-| Docker Scout | Requires a Docker account; not recommended without a decision on third-party access. |
+Every published digest is scanned by the `Scan (<target>)` jobs before any tag is applied.
 
-The existing `Dependency security` job already gates critical production dependency advisories.
+- Scanner: Trivy CLI 0.77.0 downloaded from the official release and verified against a SHA-256 pinned in the
+  workflow (`sha256sum --check --strict`). No third-party action is used.
+- Scope: vulnerabilities of severity CRITICAL and HIGH, scanned by digest, for all seven images.
+- **Findings do not fail the run (report-only).** They produce a warning annotation, a step-summary table and a
+  `trivy-<target>` artifact (JSON, 30 days). Nothing is suppressed: no ignore files and no `--ignore-unfixed`.
+- **Scanner failures are different from findings.** If Trivy cannot run, cannot pull the image, or writes a missing,
+  empty or malformed report, the job fails with `Scanner execution failure`, and the manifest and tag jobs do not run.
+  A clean result therefore always means that a valid report was produced.
+- Gating later is a one-line change (`--exit-code 1` for the chosen policy) once a policy for unfixable base-image
+  findings is agreed. Dependencies are never upgraded automatically; findings go through normal review.
+
+The existing `Dependency security` job still gates critical production dependency advisories.
 
 ## GHCR package visibility and access
 
