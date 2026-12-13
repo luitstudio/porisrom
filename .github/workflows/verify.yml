@@ -223,6 +223,11 @@ jobs:
     timeout-minutes: 30
     env:
       # Fresh loopback port for the disposable PostgreSQL 16 harness database (the harness rejects 55439).
+      # The harness validates Vitest's summary with a plain-text regex (/Test Files\s+\d+ passed/). Vitest
+      # colours its output on CI runners, which inserts ANSI codes inside that text. NO_COLOR keeps the
+      # output plain; it overrides FORCE_COLOR in Vitest's colour library. Nothing is relaxed: the harness
+      # regex and the CI assertion are unchanged.
+      NO_COLOR: "1"
       PORISROM_VERIFIER_TEST_PORT: "55701"
       PORISROM_EXECUTE_VERIFIER_SECURITY_HARNESS: "yes"
       # Synthetic, public fixture credentials. Each security boundary keeps its own database role
