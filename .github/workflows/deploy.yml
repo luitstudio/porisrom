@@ -1,0 +1,287 @@
+# Porisrom continuous deployment. Manual dispatch only; never triggered by push, pull request, schedule or tag.
+#
+# Trust chain (every link is verified, none is assumed):
+#   dispatcher -> environment approval (GitHub settings, not YAML) -> exact commit == dispatched commit
+#   -> manifest SHA-256 pinned by the dispatcher -> seven-image manifest valid -> publishing run succeeded for that
+#   commit (all 17 jobs) -> production only: successful staging deployment of the SAME commit
+#   -> pinned SSH host key + per-environment key whose forced command fixes the environment
+#   -> root-owned server entrypoint that re-validates everything and talks to Docker.
+#
+# This workflow holds no write permission on GitHub and no registry credential: the VPS pulls images by digest with
+# its own read-only credential. See docs/deploy/ for the GitHub settings, server setup and runbook.
+name: Deploy
+
+run-name: Deploy ${{ inputs.action }} ${{ inputs.environment }} ${{ inputs.source_sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target environment (separate GitHub environments, separate SSH keys).
+        required: true
+        type: choice
+        options: [staging, production]
+      action:
+        description: deploy a published release; rollback to the previous recorded release (images only, schema must match); staging-start / staging-stop for the on-demand staging stack.
+        required: true
+        type: choice
+        options: [deploy, rollback, staging-start, staging-stop]
+      source_sha:
+        description: Full 40-character commit SHA. Must equal the dispatched commit (deploy only).
+        required: false
+        type: string
+      publish_run_id:
+        description: Numeric id of the successful "Publish images" run for this commit and environment (deploy only).
+        required: false
+        type: string
+      manifest_sha256:
+        description: SHA-256 printed by the publishing run for release-manifest.json (deploy only).
+        required: false
+        type: string
+      staging_run_id:
+        description: Production only. Numeric id of the successful staging "Deploy" run for the same commit.
+        required: false
+        type: string
+      recovery_point_id:
+        description: Production migrations only. Verified backup set id such as 20261201T021500Z-daily.
+        required: false
+        type: string
+      allow_migrations:
+        description: Allow applying pending Prisma migrations (forward-only). Production also requires recovery_point_id.
+        required: false
+        type: boolean
+        default: false
+      accept_rebuilt_shared_images:
+        description: Production only. Accept that backend/admission/verifier/finalizer/migrate images differ from the staging-tested digests.
+        required: false
+        type: boolean
+        default: false
+      confirm:
+        description: "Exactly 'deploy <environment> <first 12 characters of source_sha>' or 'rollback <environment>'."
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+# One queue per environment; a started deployment is never cancelled by a newer dispatch. (GitHub keeps at most one
+# pending run per group, so a newer pending dispatch replaces an older pending one; started runs are untouched.)
+# The VPS additionally serialises staging and production with a host lock.
+concurrency:
+  group: porisrom-deploy-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    name: Release gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      bundle_sha256: ${{ steps.bundle.outputs.bundle_sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24.11.0
+      - name: Validate dispatch inputs and trust context
+        env:
+          REPO_IS_FORK: ${{ github.event.repository.fork }}
+          INPUT_ENVIRONMENT: ${{ inputs.environment }}
+          INPUT_ACTION: ${{ inputs.action }}
+          INPUT_SOURCE_SHA: ${{ inputs.source_sha }}
+          INPUT_PUBLISH_RUN_ID: ${{ inputs.publish_run_id }}
+          INPUT_MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+          INPUT_STAGING_RUN_ID: ${{ inputs.staging_run_id }}
+          INPUT_RECOVERY_POINT_ID: ${{ inputs.recovery_point_id }}
+          INPUT_ALLOW_MIGRATIONS: ${{ inputs.allow_migrations }}
+          INPUT_CONFIRM: ${{ inputs.confirm }}
+        run: node scripts/ci/deploy-cli.mjs validate-inputs
+      - name: Download the release manifest from the publishing run
+        if: inputs.action == 'deploy'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-manifest-${{ inputs.source_sha }}-${{ inputs.environment }}
+          path: manifest
+          run-id: ${{ inputs.publish_run_id }}
+          github-token: ${{ github.token }}
+      - name: Verify the pinned manifest and the publishing run
+        if: inputs.action == 'deploy'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          INPUT_ENVIRONMENT: ${{ inputs.environment }}
+          INPUT_SOURCE_SHA: ${{ inputs.source_sha }}
+          INPUT_PUBLISH_RUN_ID: ${{ inputs.publish_run_id }}
+          INPUT_MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+        run: node scripts/ci/deploy-cli.mjs verify-release --manifest manifest/release-manifest.json
+      - name: Download staging evidence (production)
+        if: inputs.action == 'deploy' && inputs.environment == 'production'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: deploy-evidence-staging
+          path: staging-evidence
+          run-id: ${{ inputs.staging_run_id }}
+          github-token: ${{ github.token }}
+      - name: Require successful staging verification of the same commit (production)
+        if: inputs.action == 'deploy' && inputs.environment == 'production'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          INPUT_STAGING_RUN_ID: ${{ inputs.staging_run_id }}
+          INPUT_ACCEPT_REBUILT_SHARED_IMAGES: ${{ inputs.accept_rebuilt_shared_images }}
+        run: node scripts/ci/deploy-cli.mjs check-staging --manifest manifest/release-manifest.json --evidence staging-evidence/deploy-evidence.json
+      - name: Assemble the server bundle
+        id: bundle
+        if: inputs.action == 'deploy'
+        run: |
+          set -euo pipefail
+          node scripts/ci/deploy-cli.mjs bundle --manifest manifest/release-manifest.json --out bundle-files
+          (cd bundle-files && tar --sort=name --owner=0 --group=0 --numeric-owner --mtime='2000-01-01 00:00Z' -cf ../bundle.tar \
+            release-manifest.json release.images.env release.meta compose.production.yml compose.production.images.yml compose.vps-staging.yml migration-role-shell-bootstrap.sql)
+          hash=$(sha256sum bundle.tar | cut -d' ' -f1)
+          echo "bundle_sha256=$hash" >> "$GITHUB_OUTPUT"
+          echo "Bundle SHA-256: \`$hash\`" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: inputs.action == 'deploy'
+        with:
+          name: deploy-bundle
+          path: |
+            bundle.tar
+            manifest/release-manifest.json
+          retention-days: 7
+          if-no-files-found: error
+
+  deploy:
+    name: Deploy
+    needs: gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+    env:
+      INPUT_ENVIRONMENT: ${{ inputs.environment }}
+      INPUT_ACTION: ${{ inputs.action }}
+      INPUT_SOURCE_SHA: ${{ inputs.source_sha }}
+      INPUT_PUBLISH_RUN_ID: ${{ inputs.publish_run_id }}
+      INPUT_MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+      INPUT_STAGING_RUN_ID: ${{ inputs.staging_run_id }}
+      INPUT_RECOVERY_POINT_ID: ${{ inputs.recovery_point_id }}
+      INPUT_ALLOW_MIGRATIONS: ${{ inputs.allow_migrations }}
+      INPUT_ACCEPT_REBUILT_SHARED_IMAGES: ${{ inputs.accept_rebuilt_shared_images }}
+      BUNDLE_SHA256: ${{ needs.gate.outputs.bundle_sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24.11.0
+      - name: Download the verified bundle
+        if: inputs.action == 'deploy'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: deploy-bundle
+          path: transfer
+      - name: Re-verify the bundle hash computed by the gate
+        if: inputs.action == 'deploy'
+        run: |
+          set -euo pipefail
+          [ "$(sha256sum transfer/bundle.tar | cut -d' ' -f1)" = "$BUNDLE_SHA256" ] || { echo "::error title=Bundle integrity::bundle.tar changed between the gate and the deploy job"; exit 1; }
+      - name: Configure SSH with a pinned host key
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.DEPLOY_SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ vars.DEPLOY_SSH_KNOWN_HOSTS }}
+          SSH_HOST: ${{ vars.DEPLOY_SSH_HOST }}
+          SSH_PORT: ${{ vars.DEPLOY_SSH_PORT }}
+          SSH_USER: ${{ vars.DEPLOY_SSH_USER }}
+        run: |
+          set -euo pipefail
+          [ -n "$SSH_PRIVATE_KEY" ] || { echo "::error title=Configuration::DEPLOY_SSH_PRIVATE_KEY is not set for environment $INPUT_ENVIRONMENT"; exit 1; }
+          [ -n "$SSH_KNOWN_HOSTS" ] || { echo "::error title=Configuration::DEPLOY_SSH_KNOWN_HOSTS (the pinned VPS host key) is not set"; exit 1; }
+          [[ "$SSH_HOST" =~ ^[A-Za-z0-9.-]{1,253}$ ]] || { echo "::error title=Configuration::DEPLOY_SSH_HOST is missing or malformed"; exit 1; }
+          [[ "${SSH_PORT:-22}" =~ ^[0-9]{1,5}$ ]] || { echo "::error title=Configuration::DEPLOY_SSH_PORT is malformed"; exit 1; }
+          [[ "${SSH_USER:-deploy}" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { echo "::error title=Configuration::DEPLOY_SSH_USER is malformed"; exit 1; }
+          install -d -m 700 "$RUNNER_TEMP/ssh"
+          umask 077
+          printf '%s\n' "$SSH_PRIVATE_KEY" > "$RUNNER_TEMP/ssh/id"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$RUNNER_TEMP/ssh/known_hosts"
+          grep -q '^\*' "$RUNNER_TEMP/ssh/known_hosts" && { echo "::error title=Configuration::wildcard host entries are not allowed in the pinned host key"; exit 1; }
+          cat > "$RUNNER_TEMP/ssh/run" <<'EOS'
+          #!/usr/bin/env bash
+          # usage: run  (stdin is forwarded to the server entrypoint)
+          exec ssh -i "$RUNNER_TEMP/ssh/id" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$RUNNER_TEMP/ssh/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=20 \
+            -o ServerAliveInterval=30 -o ServerAliveCountMax=6 -p "${SSH_PORT:-22}" "${SSH_USER:-deploy}@${SSH_HOST}"
+          EOS
+          chmod 700 "$RUNNER_TEMP/ssh/run"
+      - name: Verify the installed server entrypoint matches this repository
+        env:
+          SSH_HOST: ${{ vars.DEPLOY_SSH_HOST }}
+          SSH_PORT: ${{ vars.DEPLOY_SSH_PORT }}
+          SSH_USER: ${{ vars.DEPLOY_SSH_USER }}
+        run: |
+          set -euo pipefail
+          printf 'v1 identify\n' | "$RUNNER_TEMP/ssh/run" | tee identify.txt
+          want_entry=$(sha256sum deploy/server/porisrom-deploy-entrypoint | cut -d' ' -f1)
+          want_smoke=$(sha256sum deploy/server/porisrom-smoke.sh | cut -d' ' -f1)
+          grep -qx "entrypoint_sha256=$want_entry" identify.txt || { echo "::error title=Server drift::the installed entrypoint differs from deploy/server/porisrom-deploy-entrypoint in this commit; review and reinstall it first"; exit 1; }
+          grep -qx "smoke_sha256=$want_smoke" identify.txt || { echo "::error title=Server drift::the installed smoke script differs from this commit"; exit 1; }
+          grep -q 'blocked=yes' identify.txt && { echo "::error title=Deployment blocked::the server recorded a BLOCKED state; operator intervention is required"; exit 1; }
+          echo "Server entrypoint verified." >> "$GITHUB_STEP_SUMMARY"
+      - name: Run the action on the server
+        id: remote
+        env:
+          SSH_HOST: ${{ vars.DEPLOY_SSH_HOST }}
+          SSH_PORT: ${{ vars.DEPLOY_SSH_PORT }}
+          SSH_USER: ${{ vars.DEPLOY_SSH_USER }}
+        run: |
+          set -uo pipefail
+          header=$(node scripts/ci/deploy-cli.mjs header)
+          set +e
+          if [ "$INPUT_ACTION" = deploy ]; then
+            { printf '%s\n' "$header"; cat transfer/bundle.tar; } | "$RUNNER_TEMP/ssh/run" 2>&1 | tee remote.log
+          else
+            printf '%s\n' "$header" | "$RUNNER_TEMP/ssh/run" 2>&1 | tee remote.log
+          fi
+          code=${PIPESTATUS[1]}
+          set -e
+          release=$(sed -n 's/^RESULT .*"release_id":"\([^"]*\)".*/\1/p' remote.log | tail -n1)
+          status=$(sed -n 's/^RESULT .*"status":"\([^"]*\)".*/\1/p' remote.log | tail -n1)
+          echo "release_id=$release" >> "$GITHUB_OUTPUT"
+          echo "result=${status:-none}" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Server result"; echo
+            echo "- Action: \`$INPUT_ACTION\` on \`$INPUT_ENVIRONMENT\`"
+            echo "- Status: \`${status:-none}\` (ssh exit $code)"
+            echo "- Release: \`${release:-n/a}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          [ "$code" -eq 0 ] && [ "$status" != "" ] && [ "$status" != blocked ] && [ "$status" != rolled_back ] && [ "$status" != needs_migration_approval ]
+      - name: Public smoke test (production, from the runner)
+        if: inputs.action == 'deploy' && inputs.environment == 'production'
+        run: deploy/server/porisrom-smoke.sh --env production --mode public
+      - name: Record deployment evidence
+        if: always() && inputs.action == 'deploy' && hashFiles('transfer/manifest/release-manifest.json') != ''
+        env:
+          REMOTE_OUTCOME: ${{ steps.remote.outcome }}
+          JOB_STATUS: ${{ job.status }}
+          RELEASE_ID: ${{ steps.remote.outputs.release_id }}
+        run: |
+          status=failed
+          [ "$REMOTE_OUTCOME" = success ] && [ "$JOB_STATUS" = success ] && status=succeeded
+          node scripts/ci/deploy-cli.mjs evidence --manifest transfer/manifest/release-manifest.json --status "$status" --release-id "$RELEASE_ID" --out deploy-evidence.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always() && inputs.action == 'deploy' && hashFiles('deploy-evidence.json') != ''
+        with:
+          name: deploy-evidence-${{ inputs.environment }}
+          path: deploy-evidence.json
+          retention-days: 90
+          if-no-files-found: error
+      - name: Remove SSH material
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/ssh"
