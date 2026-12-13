@@ -3,7 +3,8 @@
 //
 // Enforces: every external action pinned to a full commit SHA (with a version comment), explicit
 // top-level `permissions`, top-level `concurrency`, a `timeout-minutes` on every job, and no
-// `pull_request_target` / `write-all` / any `write` permission / `secrets: inherit`. Does not touch the network.
+// `pull_request_target` / `write-all` / `secrets: inherit` / any `write` permission other than job-level
+// `packages: write` in publish-images.yml, which must be manual-dispatch only and use a protected environment. Does not touch the network.
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
@@ -25,10 +26,23 @@ for (const file of files) {
       else if (!ref.startsWith("./") && !/#\s*v\d/.test(rest)) fail(`line ${index + 1}: pinned action needs a '# vX.Y.Z' comment so Dependabot can update it: ${ref}`);
     }
     if (/pull_request_target/.test(line) && !/^\s*#/.test(line)) fail(`line ${index + 1}: pull_request_target is not allowed`);
-    if (/^\s+[a-z-]+:\s*write\s*(#.*)?$/.test(line)) fail(`line ${index + 1}: write permission is not allowed (read-only workflow): ${line.trim()}`);
+    const write = line.match(/^(\s+)([a-z-]+):\s*write\s*(#.*)?$/);
+    if (write) {
+      // The only write permission anywhere is `packages: write`, scoped to a job of the publishing workflow.
+      const allowed = file === "publish-images.yml" && write[2] === "packages" && write[1].length >= 6;
+      if (!allowed) fail(`line ${index + 1}: write permission is not allowed here: ${line.trim()}`);
+    }
     if (/permissions:\s*write-all/.test(line) || /secrets:\s*inherit/.test(line)) fail(`line ${index + 1}: forbidden broad permission/secret inheritance`);
   });
 
+  if (file === "publish-images.yml") {
+    // Trust boundary: publishing is manual-dispatch only; no push, PR, schedule or workflow_run triggers.
+    const onBlock = text.match(/^on:\n((?:[ \t]+.*\n|\n)*)/m)?.[1] ?? "";
+    const triggers = [...onBlock.matchAll(/^  ([a-z_]+):/gm)].map((m) => m[1]);
+    if (triggers.length !== 1 || triggers[0] !== "workflow_dispatch") fail(`publishing may only be triggered by workflow_dispatch, found: ${triggers.join(", ") || "none"}`);
+    if (/^\s*tags:/m.test(onBlock)) fail("publishing must not trigger on tag pushes");
+    if (!/^    environment:[ \t]+[A-Za-z0-9._-]+[ \t]*(#.*)?$/m.test(text)) fail("a job of the publishing workflow must run in a protected environment (job-level `environment:`)");
+  }
   if (!/^permissions:/m.test(text)) fail("missing top-level `permissions:`");
   if (!/^concurrency:/m.test(text)) fail("missing top-level `concurrency:`");
 

@@ -30,3 +30,5 @@ tmp
 docs
 .github
 scripts/ci
+release-artifacts
+artifacts
