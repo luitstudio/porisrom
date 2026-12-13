@@ -1,0 +1,229 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createServer } from "node:http";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { REQUIRED_DEPLOY_JOBS, buildEvidence, buildRequestHeader, checkStagingEvidence, sharedDigests, validateDeployInputs, verifyReleaseInputs } from "./deploy-lib.mjs";
+import { TARGETS, buildManifest, renderImageEnv } from "./publish-lib.mjs";
+
+const root = new URL("../../", import.meta.url);
+const read = (p) => readFileSync(new URL(p, root), "utf8").replace(/\r/g, "");
+const path = (p) => new URL(p, root).pathname.replace(/^\/([A-Za-z]:)/, "$1");
+const hasBash = spawnSync("bash", ["-c", "true"]).status === 0;
+
+const SHA = "a".repeat(40), H = "b".repeat(64);
+const dispatch = (o = {}) => ({ eventName: "workflow_dispatch", ref: "refs/heads/feature/x", githubSha: SHA, isFork: false, action: "deploy", environment: "staging", sourceSha: SHA, publishRunId: "123", manifestSha256: H, confirm: `deploy staging ${SHA.slice(0, 12)}`, ...o });
+const prodDispatch = (o = {}) => dispatch({ ref: "refs/heads/main", environment: "production", stagingRunId: "55", confirm: `deploy production ${SHA.slice(0, 12)}`, ...o });
+
+test("a correct staging dispatch is accepted and production adds its extra gates", () => {
+  assert.deepEqual(validateDeployInputs(dispatch()), []);
+  assert.deepEqual(validateDeployInputs(prodDispatch()), []);
+  assert.ok(validateDeployInputs(prodDispatch({ stagingRunId: "" })).some((p) => p.includes("staging_run_id")));
+  assert.ok(validateDeployInputs(prodDispatch({ ref: "refs/heads/feature/porisrom-v4" })).some((p) => p.includes("main or release")));
+  assert.ok(validateDeployInputs(prodDispatch({ allowMigrations: true })).some((p) => p.includes("recovery_point_id")));
+  assert.deepEqual(validateDeployInputs(prodDispatch({ allowMigrations: true, recoveryPointId: "20261201T021500Z-daily" })), []);
+});
+
+test("forks, other events, tags, wrong commits, bad hashes and wrong confirmations are rejected", () => {
+  for (const [override, text] of [[{ isFork: true }, "fork"], [{ eventName: "push" }, "manual dispatch"], [{ ref: "refs/tags/v1" }, "branch ref"],
+    [{ sourceSha: "b".repeat(40) }, "dispatched commit"], [{ sourceSha: "abc" }, "40-character"], [{ manifestSha256: "xyz" }, "64-character"],
+    [{ publishRunId: "12; rm -rf" }, "publish_run_id"], [{ confirm: "yes" }, "confirm"], [{ environment: "qa" }, "environment must"], [{ action: "nuke" }, "action must"],
+    [{ recoveryPointId: "../../etc" }, "recovery_point_id"]]) {
+    assert.ok(validateDeployInputs(dispatch(override)).some((p) => p.includes(text)), text);
+  }
+});
+
+test("rollback and staging start/stop need no manifest, and start/stop are staging-only", () => {
+  assert.deepEqual(validateDeployInputs({ ...dispatch(), action: "rollback", confirm: "rollback staging", sourceSha: "" }), []);
+  assert.ok(validateDeployInputs({ ...dispatch(), action: "rollback", confirm: "go" }).some((p) => p.includes("rollback staging")));
+  assert.deepEqual(validateDeployInputs({ ...dispatch(), action: "staging-start" }), []);
+  assert.ok(validateDeployInputs({ ...prodDispatch(), action: "staging-stop" }).some((p) => p.includes("only valid for the staging")));
+});
+
+const digests = Object.fromEntries(TARGETS.map((t, i) => [t, `sha256:${String(i + 1).repeat(64)}`]));
+const manifestFor = (environment, d = digests) => JSON.parse(JSON.stringify(buildManifest({ owner: "luitstudio", repository: "luitstudio/porisrom", sha: SHA, ref: "refs/heads/main", environment, semver: "", backendUrl: "https://api.porisrom.com", publicBackendUrl: "https://api.porisrom.com", runId: "123", runAttempt: "1", runUrl: "https://github.com/x", generatedAt: "2026-12-14T00:00:00Z", digests: d })));
+
+test("the manifest must match the commit, the environment and the publishing run id", () => {
+  const input = { environment: "staging", sourceSha: SHA, publishRunId: "123" };
+  assert.deepEqual(verifyReleaseInputs({ manifest: manifestFor("staging"), ...input }), []);
+  assert.ok(verifyReleaseInputs({ manifest: manifestFor("production"), ...input }).some((p) => p.includes("published for 'production'")));
+  assert.ok(verifyReleaseInputs({ manifest: manifestFor("staging"), ...input, publishRunId: "999" }).some((p) => p.includes("run 123")));
+  assert.ok(verifyReleaseInputs({ manifest: manifestFor("staging"), ...input, sourceSha: "c".repeat(40) }).some((p) => p.includes("manifest is for")));
+  const broken = manifestFor("staging"); broken.images.pop();
+  assert.ok(verifyReleaseInputs({ manifest: broken, ...input }).length > 0);
+});
+
+const okRun = { path: ".github/workflows/deploy.yml", event: "workflow_dispatch", status: "completed", conclusion: "success", head_sha: SHA, head_repository: { full_name: "luitstudio/porisrom" }, html_url: "https://github.com/luitstudio/porisrom/actions/runs/55" };
+const jobs = (bad = {}) => ({ jobs: REQUIRED_DEPLOY_JOBS.map((name) => ({ name, conclusion: bad[name] ?? "success" })) });
+const staging = (over = {}) => ({ ...buildEvidence({ environment: "staging", action: "deploy", status: "succeeded", manifest: manifestFor("staging"), manifestSha256: H, releaseId: "r", runId: "55", finishedAt: "t" }), ...over });
+const gate = (evidence, run = okRun, j = jobs(), manifest = manifestFor("production")) =>
+  checkStagingEvidence({ fetchJson: async (p) => (p.includes("/jobs") ? j : run), repository: "luitstudio/porisrom", stagingRunId: "55", evidence, manifest });
+
+test("production requires successful staging evidence for the same commit", async () => {
+  assert.equal((await gate(staging())).ok, true);
+  for (const [name, result] of [
+    ["failed evidence", await gate(staging({ status: "failed" }))], ["other commit", await gate(staging({ sourceSha: "c".repeat(40) }))],
+    ["wrong env", await gate(staging({ environment: "production" }))], ["other run id", await gate(staging({ deployRunId: "99" }))],
+    ["run failed", await gate(staging(), { ...okRun, conclusion: "failure" })], ["other workflow", await gate(staging(), { ...okRun, path: ".github/workflows/verify.yml" })],
+    ["run for other commit", await gate(staging(), { ...okRun, head_sha: "c".repeat(40) })], ["fork run", await gate(staging(), { ...okRun, head_repository: { full_name: "x/y" } })],
+    ["job failed", await gate(staging(), okRun, jobs({ Deploy: "failure" }))], ["missing evidence", await gate(null)]]) assert.equal(result.ok, false, name);
+});
+
+test("rebuilt shared images are reported so a human must accept them", async () => {
+  const same = await gate(staging());
+  assert.deepEqual(same.rebuiltShared.sort(), ["admission", "backend", "finalizer", "migrate", "verifier"].filter((t) => same.rebuiltShared.includes(t)));
+  assert.equal(same.rebuiltShared.length, 0);
+  const prodDigests = { ...digests, backend: `sha256:${"9".repeat(64)}` };
+  const rebuilt = await gate(staging(), okRun, jobs(), manifestFor("production", prodDigests));
+  assert.deepEqual(rebuilt.rebuiltShared, ["backend"]);
+  assert.deepEqual(Object.keys(sharedDigests(manifestFor("staging"))).sort(), ["admission", "backend", "finalizer", "migrate", "verifier"]);
+});
+
+test("the server request line has one strict grammar and rejects injection", () => {
+  const line = buildRequestHeader({ verb: "deploy", sourceSha: SHA, manifestSha256: H, bundleSha256: H, publishRunId: "7", migrations: true, recoveryPointId: "20261201T021500Z-daily", acceptRebuilt: false, stagingRunId: "5" });
+  assert.equal(line, `v1 deploy sha=${SHA} manifest=${H} bundle=${H} run=7 migrations=1 recovery=20261201T021500Z-daily accept=0 staging=5`);
+  assert.equal(buildRequestHeader({ verb: "rollback" }), "v1 rollback");
+  assert.throws(() => buildRequestHeader({ verb: "deploy", sourceSha: `${SHA}; reboot`, manifestSha256: H, bundleSha256: H, publishRunId: "7" }));
+  assert.throws(() => buildRequestHeader({ verb: "deploy", sourceSha: SHA, manifestSha256: H, bundleSha256: H, publishRunId: "7", recoveryPointId: "../x" }));
+  assert.throws(() => buildRequestHeader({ verb: "bash" }));
+});
+
+const bash = (script, env = {}) => spawnSync("bash", ["-c", script], { encoding: "utf8", env: { ...process.env, ...env } });
+const entry = path("deploy/server/porisrom-deploy-entrypoint");
+const sourced = (body) => bash(`set +e; source '${entry}'; set +e; ${body}`);
+
+test("server entrypoint: script parses and the JS and bash request grammars agree", { skip: !hasBash }, () => {
+  assert.equal(bash(`bash -n '${entry}' && bash -n '${path("deploy/server/porisrom-smoke.sh")}'`).status, 0);
+  const good = buildRequestHeader({ verb: "deploy", sourceSha: SHA, manifestSha256: H, bundleSha256: H, publishRunId: "7", migrations: true, recoveryPointId: "20261201T021500Z-daily", acceptRebuilt: true, stagingRunId: "5" });
+  const out = sourced(`parse_header '${good}' && echo "$VERB $R_SHA $R_RUN $R_MIGRATIONS $R_RECOVERY $R_ACCEPT $R_STAGING"`);
+  assert.equal(out.stdout.trim(), `deploy ${SHA} 7 1 20261201T021500Z-daily 1 5`);
+  for (const verb of ["identify", "status", "smoke", "rollback", "staging-start", "staging-stop"]) assert.match(sourced(`parse_header 'v1 ${verb}' && echo "$VERB"`).stdout, new RegExp(verb));
+  for (const bad of ["", "v2 identify", "v1 identify; id", "v1 deploy", "v1 bash", `${good} extra`, good.replace("staging=5", "staging=$(id)"), good.replace(SHA, "../../etc/passwd"), "v1 rollback x"]) {
+    assert.notEqual(sourced(`parse_header '${bad.replace(/'/g, "")}'; echo rc=$?`).stdout.trim(), "rc=0", bad);
+  }
+});
+
+test("server entrypoint: bundle allowlist, image env and migration classification", { skip: !hasBash }, () => {
+  const ok = "-rw-r--r-- 0/0 10 2000-01-01 00:00 ";
+  const names = ["release-manifest.json", "release.images.env", "release.meta", "compose.production.yml", "compose.production.images.yml"];
+  const listing = (extra = []) => [...names, ...extra].map((n) => `${ok}${n}`).join("\n");
+  assert.equal(sourced(`printf '%s\\n' '${listing()}' | validate_bundle_listing; echo rc=$?`).stdout.trim().endsWith("rc=0"), true);
+  for (const bad of [listing(["evil.sh"]), listing(["../x"]), `${listing()}\nlrwxrwxrwx 0/0 0 2000-01-01 00:00 release.meta -> /etc/shadow`, listing(["release.meta"]), names.slice(1).map((n) => `${ok}${n}`).join("\n")]) {
+    assert.ok(!sourced(`printf '%s\\n' '${bad}' | validate_bundle_listing >/dev/null; echo rc=$?`).stdout.trim().endsWith("rc=0"), bad);
+  }
+  const dir = mkdtempSync(join(tmpdir(), "deploy-test-"));
+  try {
+    const m = manifestFor("staging"); const f = join(dir, "e.env"); writeFileSync(f, renderImageEnv(m));
+    assert.equal(sourced(`validate_images_env '${f.replace(/\\/g, "/")}'; echo rc=$?`).stdout.trim().endsWith("rc=0"), true);
+    for (const mutate of [(t) => t.replace("sha256:", "sha256:z"), (t) => t.replace(/ghcr\.io\/luitstudio/, "ghcr.io/attacker"), (t) => t.replace(/^PORISROM_ADMIN_IMAGE=.*$/m, ""), (t) => `${t}\nEXTRA=1\n`, (t) => t.replace("porisrom-admin@", "porisrom-backend@")]) {
+      writeFileSync(f, mutate(renderImageEnv(m)));
+      assert.ok(!sourced(`validate_images_env '${f.replace(/\\/g, "/")}' >/dev/null; echo rc=$?`).stdout.trim().endsWith("rc=0"));
+    }
+    const status = (text) => { writeFileSync(join(dir, "s.txt"), text); return sourced(`classify_migration_status '${join(dir, "s.txt").replace(/\\/g, "/")}'`).stdout.trim(); };
+    assert.equal(status("Database schema is up to date!"), "up_to_date");
+    assert.equal(status("Following migrations have not yet been applied:\n2026_x"), "pending");
+    assert.equal(status("Migration `x` failed to apply cleanly (P3009)"), "failed");
+    assert.equal(status("The migrations from the database are not found locally in prisma/migrations"), "db_ahead");
+    assert.equal(status("something unexpected"), "unknown");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("server entrypoint: staging isolation reports shared secrets by name only", { skip: !hasBash }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "iso-test-"));
+  try {
+    const keys = "POSTGRES_PASSWORD POSTGRES_DB POSTGRES_USER JWT_ACCESS_SECRET JWT_REFRESH_SECRET AUTH_SECRET AUTH_GOOGLE_ID AUTH_GOOGLE_SECRET GOOGLE_CLIENT_ID CLOUDINARY_CLOUD_NAME CLOUDINARY_API_KEY CLOUDINARY_API_SECRET SOCKET_CHANNEL_PREFIX VERIFIER_WORKER_ID FINALIZER_WORKER_ID VERIFIER_PRINCIPAL_ID VERIFIER_CERTIFICATE_FINGERPRINT BACKUP_COORDINATOR_MTLS_PROXY_TOKEN DATABASE_URL MIGRATION_DATABASE_URL ADMISSION_DATABASE_URL VERIFIER_DISPATCH_DATABASE_URL FINALIZER_DATABASE_URL ADMISSION_TLS_KEY_FILE ADMISSION_TLS_CERT_FILE ADMISSION_TLS_CLIENT_CA_FILE VERIFIER_TLS_KEY_FILE VERIFIER_TLS_CERT_FILE VERIFIER_TLS_CA_FILE VERIFIER_SIGNING_KEY_FILE PORISROM_BACKUP_CANDIDATE_ROOT".split(" ");
+    const prod = keys.map((k) => `${k}=prod-${k}`).join("\n") + "\nFRONTEND_ORIGIN=https://app.porisrom.com\n";
+    const stag = (over = {}) => { const v = { ...Object.fromEntries(keys.map((k) => [k, `stg-${k}`])), PORISROM_BACKUP_CANDIDATE_ROOT: "/opt/porisrom/staging-backups/candidates", FRONTEND_ORIGIN: "https://staging.porisrom.com", ...over }; return Object.entries(v).filter(([, x]) => x !== null).map(([k, x]) => `${k}=${x}`).join("\n") + "\n"; };
+    const p = join(dir, "p.env"), s = join(dir, "s.env"), sh = (f) => f.replace(/\\/g, "/");
+    writeFileSync(p, prod);
+    writeFileSync(s, stag());
+    assert.equal(sourced(`check_isolation '${sh(p)}' '${sh(s)}'; echo rc=$?`).stdout.trim(), "rc=0");
+    writeFileSync(s, stag({ JWT_ACCESS_SECRET: "prod-JWT_ACCESS_SECRET" }));
+    const shared = sourced(`check_isolation '${sh(p)}' '${sh(s)}'; echo rc=$?`);
+    assert.match(shared.stdout, /shares JWT_ACCESS_SECRET with production/);
+    assert.doesNotMatch(shared.stdout, /prod-JWT_ACCESS_SECRET/);
+    writeFileSync(s, stag({ CLOUDINARY_CLOUD_NAME: null }));
+    assert.match(sourced(`check_isolation '${sh(p)}' '${sh(s)}'`).stdout, /does not set CLOUDINARY_CLOUD_NAME/);
+    writeFileSync(s, stag({ BACKEND_PUBLIC_URL: "https://api.porisrom.com" }));
+    assert.match(sourced(`check_isolation '${sh(p)}' '${sh(s)}'`).stdout, /production hostname/);
+    writeFileSync(s, stag({ PORISROM_BACKUP_CANDIDATE_ROOT: "/opt/porisrom/backups/candidates" }));
+    assert.match(sourced(`check_isolation '${sh(p)}' '${sh(s)}'`).stdout, /staging-backups/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+async function withMockServer(handler, run) {
+  const server = createServer(handler);
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try { return await run(`http://127.0.0.1:${server.address().port}`); } finally { server.close(); }
+}
+const smokeScript = path("deploy/server/porisrom-smoke.sh");
+const goodHeaders = { "x-content-type-options": "nosniff", "x-frame-options": "DENY", "referrer-policy": "no-referrer", "permissions-policy": "camera=()" };
+const runSmoke = (base) => new Promise((resolve) => {
+  const child = spawnSync("bash", [smokeScript, "--mode", "custom", "--frontend-url", base, "--backend-url", base, "--admin-url", base], { encoding: "utf8" });
+  resolve(child);
+});
+
+test("smoke test passes on a healthy deployment and fails on every kind of regression", { skip: !hasBash }, async () => {
+  const healthy = (req, res) => {
+    const headers = { ...goodHeaders };
+    if (req.url === "/health/ready") { res.writeHead(200, { ...headers, "content-type": "application/json" }); return res.end('{"status":"ready"}'); }
+    res.writeHead(200, headers); res.end("ok");
+  };
+  await withMockServer(healthy, async (base) => {
+    // spawnSync blocks the event loop, so run it in a child process that the mock server can answer.
+    const { spawn } = await import("node:child_process");
+    const result = await new Promise((resolve) => { let out = ""; const c = spawn("bash", [smokeScript, "--mode", "custom", "--frontend-url", base, "--backend-url", base, "--admin-url", base]); c.stdout.on("data", (d) => (out += d)); c.on("close", (code) => resolve({ code, out })); });
+    assert.equal(result.code, 0, result.out);
+    assert.match(result.out, /SMOKE \d+\/\d+ passed/);
+  });
+  const variants = {
+    "not ready": (req, res) => { res.writeHead(req.url === "/health/ready" ? 503 : 200, goodHeaders); res.end('{"status":"not_ready"}'); },
+    "missing nosniff": (req, res) => { const h = { ...goodHeaders }; delete h["x-content-type-options"]; res.writeHead(200, h); res.end('{"status":"ready"}'); },
+    "x-powered-by leaked": (req, res) => { res.writeHead(200, { ...goodHeaders, "x-powered-by": "Express" }); res.end('{"status":"ready"}'); },
+    "admin down": (req, res) => { res.writeHead(req.url === "/login" ? 500 : 200, goodHeaders); res.end('{"status":"ready"}'); },
+  };
+  const { spawn } = await import("node:child_process");
+  for (const [name, handler] of Object.entries(variants)) {
+    await withMockServer(handler, async (base) => {
+      const result = await new Promise((resolve) => { let out = ""; const c = spawn("bash", [smokeScript, "--mode", "custom", "--frontend-url", base, "--backend-url", base, "--admin-url", base]); c.stdout.on("data", (d) => (out += d)); c.on("close", (code) => resolve({ code, out })); });
+      assert.equal(result.code, 1, `${name}: ${result.out}`);
+      assert.match(result.out, /FAIL /);
+    });
+  }
+  assert.equal(runSmoke === undefined, false);
+});
+
+test("deploy workflow invariants", () => {
+  const w = read(".github/workflows/deploy.yml");
+  assert.match(w, /^on:\n  workflow_dispatch:/m);
+  assert.doesNotMatch(w, /^  (push|pull_request|schedule|workflow_run):/m);
+  assert.match(w, /cancel-in-progress: false/);
+  assert.match(w, /StrictHostKeyChecking=yes/);
+  assert.doesNotMatch(w, /StrictHostKeyChecking=(no|accept-new)/);
+  assert.match(w, /environment: \$\{\{ inputs\.environment \}\}/);
+  assert.doesNotMatch(w, /(contents|packages|actions|id-token|deployments): write/);
+  assert.doesNotMatch(w, /ghcr\.io|docker\/login-action/);
+  assert.ok(w.indexOf("verify-release") < w.indexOf("check-staging") && w.indexOf("check-staging") < w.indexOf("Assemble the server bundle"), "verification must precede the bundle");
+  assert.ok(w.indexOf("Verify the installed server entrypoint") < w.indexOf("Run the action on the server"), "server drift check must precede the deploy");
+  assert.ok(w.indexOf("Re-verify the bundle hash") < w.indexOf("Run the action on the server"));
+});
+
+test("staging override isolates the stack and keeps it on demand", () => {
+  const c = read("deploy/compose.vps-staging.yml").split("\n").filter((l) => !l.trim().startsWith("#")).join("\n");
+  assert.match(c, /^name: porisrom-staging$/m);
+  assert.doesNotMatch(c, /porisrom-production/);
+  for (const port of ['"127.0.0.1:4400:4000"', '"127.0.0.1:3300:3000"', '"127.0.0.1:3301:3001"']) assert.ok(c.includes(port), port);
+  assert.doesNotMatch(c, /127\.0\.0\.1:(3000|3001|3100|4000):/, "staging must never bind a production loopback port");
+  assert.equal((c.match(/restart: "no"/g) ?? []).length, 7);
+  const mib = [...c.matchAll(/mem_limit: (\d+)m/g)].reduce((sum, m) => sum + Number(m[1]), 0);
+  assert.equal(mib, 2080);
+});
+
+test("the server entrypoint never adds Docker access for the deploy user and never deletes data", () => {
+  const e = read("deploy/server/porisrom-deploy-entrypoint");
+  assert.doesNotMatch(e, /\beval\b|\bdocker (volume|system) (rm|prune)|compose[^\n]* down|\bdown -v\b|--volumes|rm -rf \/(var|opt|etc)|usermod|groupadd|chmod 777/);
+  assert.match(e, /migrate deploy/);
+  assert.doesNotMatch(e, /migrate (reset|dev|resolve)|db push/, "never reverse or rewrite migrations");
+});
