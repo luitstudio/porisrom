@@ -53,3 +53,9 @@ No authorized VPS connection was available. The reviewed deployment files requir
 - **Local application readiness: GO.** Database/backend gates and owner-confirmed manual browser E2E are complete.
 - **Release candidate preparation readiness: GO pending owner approval of the exact manifest.** The manifest is proposed, not yet immutable.
 - **Production deployment readiness: NO-GO.** Production-specific inspection, backups, credentials, migration authorization, and all unresolved local gates remain.
+
+## Addendum (Phase 2) — verifier environment template
+
+The exclusion list above records `apps/verifier/.env.example` as excluded **at the time of the release-candidate review**; that statement is preserved unchanged as historical evidence. The file was then an untracked draft that did not match the worker: it set `VERIFIER_ARTIFACT_DATABASE_URL` (the worker refuses to start when that variable is present) and listed a PEM private-key variable that nothing reads.
+
+During Phase 2 the file was rewritten from `apps/verifier/src/main.ts`, `apps/verifier/src/artifact-verifier-admission.worker.ts` and the `verifier` service in `deploy/compose.production.yml`, and is now tracked as a deployment template. It contains placeholders only, lists every required variable, shows the compose-fixed paths as comments, and states which variables must not be set. It supersedes the exclusion for this one file; the other four exclusions are unchanged.
