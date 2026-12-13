@@ -110,3 +110,7 @@ Configure these in the GitHub UI before the first publish. None of them is set b
 4. Read-only VPS credential created and tested against a private test package after the first publish.
 5. Decision on the scan policy (stay report-only or gate on fixable CRITICAL).
 6. Where production manifests are retained and backed up.
+
+## 6. Production publishing is a promotion (Phase 4.1)
+
+A publish with `environment=production` additionally requires `staging_deploy_run_id` (a successful staging **Deploy** run) and `staging_signoff_run_id` (a **Staging sign-off** run). The gate verifies both and the `publish` jobs for backend, migrate, admission, verifier and finalizer **reuse the staging-tested digests instead of building**; they still pass the full image verification, attestation check and Trivy scan. Frontend and admin are built for production and their baked configuration is verified afterwards. A staging publish takes no promotion inputs. The required order is therefore: publish staging, deploy staging, sign off, publish production, deploy production.

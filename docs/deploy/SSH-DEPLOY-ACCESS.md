@@ -15,7 +15,9 @@ GitHub runner --ssh (pinned host key, per-environment key)--> deploy@VPS
 - The environment is fixed by the key, so the staging key cannot deploy production even if the workflow were tampered with.
 - The caller supplies only: a verb, a 40-hex commit, 64-hex hashes, numeric run ids, an optional backup-set id (`YYYYMMDDTHHMMSSZ-daily|weekly|monthly`) and two booleans. Nothing is used as a path or shell text. The release directory name is generated on the server.
 - The bundle (stdin, max 1 MiB, SHA-256 pinned in the request) may contain only seven allowlisted file names, regular files only. The image env must contain exactly seven `ghcr.io/luitstudio/porisrom-<target>@sha256:<64 hex>` lines that also appear in the manifest.
-- Before every deployment the workflow runs `identify` and refuses to continue unless the installed entrypoint and smoke script hashes equal the files in the dispatched commit (server drift detection).
+- Mutating requests run in a detached root worker (see `SECURITY-REVIEW.md`), so a dropped connection cannot interrupt a deployment; `IN_PROGRESS` and `BLOCKED` markers stop further requests until an operator acts.
+
+Before every deployment the workflow runs `identify` and refuses to continue unless the installed entrypoint and smoke script hashes equal the files in the dispatched commit (server drift detection).
 
 ## Server configuration (operator, not applied)
 
@@ -40,7 +42,7 @@ GitHub runner --ssh (pinned host key, per-environment key)--> deploy@VPS
 4. **Host key pinning.** Read the fingerprint on the VPS console (Hostinger panel or `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`) and build the `known_hosts` line from that public key file. Do not run `ssh-keyscan` over the internet and trust the result. Store it in the `DEPLOY_SSH_KNOWN_HOSTS` environment variable (public data). The workflow uses `StrictHostKeyChecking=yes`, `IdentitiesOnly=yes`, `BatchMode=yes` and ignores global known_hosts.
 5. **Registry pull credential (root, read-only).** `docker login ghcr.io --username <machine-user> --password-stdin` as root with a classic token carrying only `read:packages`, stored root-only. See `docs/ci/GHCR-ACTIVATION.md` section 4.
 6. **Environment files.** `/etc/porisrom/production.env` (existing) and `/etc/porisrom/staging.env` (new), root-owned, mode 600. The entrypoint refuses to run otherwise and never prints them. `staging.env` must differ from production for every credential and identity (the entrypoint compares names, never values, and reports only the shared variable names).
-7. **Initialization markers.** First deployment of an environment is the manual procedure in `deploy/PRODUCTION-DEPLOYMENT.md`. Only after it succeeds, an operator creates `/var/lib/porisrom/deployments/<env>/initialized`. Until then the entrypoint refuses to deploy.
+7. **Adoption record (not a touched marker).** First bring-up of an environment is the manual procedure in `deploy/PRODUCTION-DEPLOYMENT.md`. Afterwards an operator runs, locally as root, `porisrom-deploy-entrypoint <env> adopt-record`, which verifies and records the Compose project, PostgreSQL volume, cluster identity and migration history (see RUNBOOK). Until that record exists the entrypoint refuses every request. This form is deliberately absent from sudoers and from the SSH request grammar.
 8. **Backups of deployment history.** `/var/lib/porisrom/deployments/` and `/opt/porisrom/releases/production/` must be included in an independent backup (see RUNBOOK, "Release history").
 
 ## GitHub settings checklist (configured in the UI, not by YAML)
@@ -48,6 +50,7 @@ GitHub runner --ssh (pinned host key, per-environment key)--> deploy@VPS
 | Where | Setting |
 |---|---|
 | Environments → `staging` | Secret `DEPLOY_SSH_PRIVATE_KEY` (staging key). Variables `DEPLOY_SSH_HOST`, `DEPLOY_SSH_PORT`, `DEPLOY_SSH_USER=deploy`, `DEPLOY_SSH_KNOWN_HOSTS`. Deployment branches: `main`, `feature/porisrom-v4`. One required reviewer who is not the dispatcher. |
+| Environments → `staging-signoff` | No secrets. Required reviewers (a person other than the one dispatching, **Prevent self-review**). Used only by the Staging sign-off workflow. |
 | Environments → `production` | Separate secret `DEPLOY_SSH_PRIVATE_KEY` (production key) and the same variables. Required reviewers (at least two), **Prevent self-review**, administrator bypass off. Deployment branches: `main` and `release/*` only (the workflow enforces the same). |
 | Environments → `ghcr-publish` | As in `docs/ci/GHCR-ACTIVATION.md`. |
 | Repository → Actions | Default `GITHUB_TOKEN` permissions read-only; fork PR workflows require approval. |

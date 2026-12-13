@@ -30,6 +30,10 @@
 app.porisrom.com {
 	import security_headers
 	encode zstd gzip
+	# Browser uploads hit Next.js server actions first (bodySizeLimit 8mb); same derivation as the API below.
+	request_body {
+		max_size 10MiB
+	}
 	reverse_proxy 127.0.0.1:3000 {
 		import upstream_headers
 		health_uri /auth/login
@@ -50,10 +54,12 @@ admin.porisrom.com {
 
 api.porisrom.com {
 	import security_headers
-	# Uploads: the largest backend request is 5 files of 1 MiB (company documents) plus form overhead; 8 MB gives margin.
-	# Re-check the controllers' multer limits before changing it.
+	# Uploads reach the API from the marketplace's Next.js server actions (server-side fetch to BACKEND_URL, which is
+	# this public origin), whose own ceiling is serverActions.bodySizeLimit "8mb" (apps/frontend/next.config.ts).
+	# 10MiB (binary, not 10MB) sits above that ceiling plus multipart framing so Caddy never rejects what Next
+	# accepts; multer (<= 5 MiB of documents, 2 MiB photos) remains the effective limit.
 	request_body {
-		max_size 8MB
+		max_size 10MiB
 	}
 	# Backup-coordinator mTLS route: deliberately absent. It requires its own verified-client-certificate site or
 	# matcher that strips and re-injects X-Porisrom-Mtls-* (docs/BACKUP-COORDINATOR-MTLS-BOUNDARY.md). Until that is
@@ -83,6 +89,9 @@ api.porisrom.com {
 staging.porisrom.com {
 	import staging_only
 	import security_headers
+	request_body {
+		max_size 10MiB
+	}
 	reverse_proxy 127.0.0.1:3300 {
 		import upstream_headers
 	}
@@ -100,7 +109,7 @@ api-staging.porisrom.com {
 	import staging_only
 	import security_headers
 	request_body {
-		max_size 8MB
+		max_size 10MiB
 	}
 	@internal path /internal/*
 	respond @internal 404

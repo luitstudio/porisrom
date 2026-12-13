@@ -7,11 +7,11 @@ Companion documents: `SSH-DEPLOY-ACCESS.md` (server and GitHub settings), `STAGI
 | Area | Implemented | Locally validated | Remotely untested |
 |---|---|---|---|
 | `deploy.yml` workflow | yes | actionlint, policy checks (incl. negative cases), invariant tests | everything that needs GitHub: environments, approvals, artifact download by run id, the publishing and staging-run checks against the API |
-| Request grammar, manifest/staging gates, evidence | yes | unit tests (JS and bash parsers agree; injection rejected) | |
-| Server entrypoint | yes | `bash -n`, sourced unit tests for parser, bundle allowlist, image env, migration classification, isolation check, no-delete/no-eval assertions | Docker, Compose, locks, disk/RAM gates, pull by digest, migrations, rollback, staging start/stop, history |
+| Request grammar, manifest/staging/sign-off gates, promotion, evidence | yes | unit tests (JS and bash parsers agree; injection rejected; exact-digest promotion; every sign-off check) | the GitHub-side calls themselves |
+| Server entrypoint | yes | `bash -n`, ShellCheck clean, sourced unit tests, real `tar` archive attacks, origin/recovery/promotion helpers, for parser, bundle allowlist, image env, migration classification, isolation check, no-delete/no-eval assertions | Docker, Compose, locks, disk/RAM gates, pull by digest, migrations, rollback, staging start/stop, history |
 | Smoke test | yes | against a mock server (pass and four failure classes) | against real services and Caddy |
 | Staging override | yes | `docker compose config` with placeholders: project, volumes, ports, limits | a real staging start |
-| Caddy | proposal only | not validated | all |
+| Caddy | proposal only | syntax validation attempted but the downloaded binary was not allowed to run in this session | all |
 | SSH restriction, sudoers, keys | specified only | | all |
 
 ## Architecture
@@ -20,8 +20,9 @@ Companion documents: `SSH-DEPLOY-ACCESS.md` (server and GitHub settings), `STAGI
 2. **Deploy** (`deploy.yml`) verifies and ships; the VPS entrypoint re-verifies and executes.
 3. The workflow trusts nothing it is told: the manifest SHA-256 is pinned by the dispatcher, the manifest must validate (seven images, owner, digests, no `latest`), match the commit, environment and publishing run id, and that run must have succeeded with all 17 jobs. Tags never authorize anything.
 4. Production additionally needs the numeric id of a successful **staging deploy** run for the same commit; its evidence artifact must say `deploy/succeeded`. The server independently requires a `succeeded` staging history record for that commit.
-5. Frontend and admin images are environment-specific; the other five are rebuilt by every publish, so production digests differ from the staging-tested ones. The workflow detects this and refuses unless `accept_rebuilt_shared_images` is ticked. **Recommended follow-up:** let the publish workflow reuse tested digests for shared images so the bytes promoted to production are the bytes tested on staging.
-6. Concurrency: one queue per environment in GitHub, never cancelling a started run; the VPS holds a single `flock` so staging and production cannot act at the same time.
+5. **Promotion, not rebuild.** Frontend and admin bake environment origins and are built per environment; the other five images (backend, migrate, admission, verifier, finalizer) are identical across environments. A production *publish* therefore requires `staging_deploy_run_id` and `staging_signoff_run_id`, verifies both, and **reuses the exact staging-tested digests** for those five (they are verified and scanned again, not rebuilt). Frontend and admin are built for production and then checked independently: the environment label, the declared API host present in the frontend bundles, and no CI placeholder origin. At deploy time production requires exact digest equality, and the server independently requires a successful staging deployment with the same SHA-256 over the five shared references. The old `accept_rebuilt_shared_images` switch no longer exists.
+6. **Operator sign-off.** Automated staging success is not enough. After deploying staging, a person performs the manual checks (Google OAuth on the staging client, admin sign-in and non-admin refusal, realtime and an upload) and dispatches **Staging sign-off** (environment `staging-signoff`, a second reviewer approves). Its artifact is required by both the production publish and the production deploy.
+7. Concurrency: one queue per environment in GitHub, never cancelling a started run; the VPS holds a single `flock` so staging and production cannot act at the same time.
 
 ## What a deployment does on the server (in order, stopping at the first failure)
 
@@ -44,7 +45,8 @@ then start services, wait for health, require verifier and finalizer to stay run
 
 - **Verification failed, no migration applied in this run, previous release matches the live schema:** the entrypoint restores the previous images (`rolled_back`, exit 40) and the workflow fails.
 - **Anything else** (migration applied, previous state not provable): `BLOCKED`. No automatic action. Operator investigates, then either rolls forward with a corrective release or, with database-owner approval, restores database **and** application together from the recovery point. Never restore only application images after finalized backup-workflow records exist (`deploy/PRODUCTION-DEPLOYMENT.md`).
-- **Manual rollback** (`action=rollback`): images only, and only if `prisma migrate status` run with the previous release's own migration image says the schema is up to date, i.e. the database contains no migration unknown to that release. Otherwise refused.
+- **Manual rollback** (`action=rollback`): images only, and only if (1) `prisma migrate status` run with the previous release's own migration image says the schema is up to date, (2) the previous and current migrate images ship an identical migration directory, and (3) both can be read. Anything uncertain is a refusal. Data written by newer code in an unchanged schema cannot be proven compatible by tooling, so a rollback is approved by a person and roll-forward remains the default.
+- **Interrupted operations.** Deployments run in a detached worker, so a dropped SSH session does not stop them. If a worker dies mid-change (power loss, kill), `IN_PROGRESS` remains and every later request is refused until an operator inspects the server and the release log under `/var/lib/porisrom/deployments/<env>/logs/` and removes the marker.
 - **Roll forward** is the default recovery for anything involving a migration.
 - Clearing `BLOCKED` is a deliberate manual act on the server after the cause is understood.
 
@@ -54,12 +56,12 @@ On the VPS: `/var/lib/porisrom/deployments/<env>/history.jsonl` (append-only, no
 
 ## First deployment (production), briefly
 
-1. Read-only VPS inspection (checklist in `SSH-DEPLOY-ACCESS.md`). Decide how the currently running stack is adopted: moving it to digest images recreates its containers while keeping the same project name and volumes. Confirm the existing project name and volume names first; if they differ from `porisrom-production`, stop and decide, because a different name would create empty volumes.
+1. Read-only VPS inspection (checklist in `SSH-DEPLOY-ACCESS.md`). Then, locally as root, run `porisrom-deploy-entrypoint production adopt-record`. It refuses unless project `porisrom-production` owns the volume `porisrom-production_production_postgres_18`, exactly one running postgres container mounts it, and the database has an applied migration history; it prints the database name, volume creation time and PostgreSQL system identifier and requires you to type the database name. The record (`/var/lib/porisrom/deployments/production/identity`) is what later stops Compose from ever silently starting a replacement empty database. If the names differ, **stop and decide**; do not adopt.
 2. Apply server configuration with approval (SSH, sudoers, entrypoint, registry login, `staging.env`, Caddy).
 3. Publish staging images and deploy staging (first staging bring-up is manual per `deploy/PRODUCTION-DEPLOYMENT.md`, then create `initialized`).
 4. Verify staging manually (Google OAuth sign-in on `staging.` with the staging OAuth client, admin sign-in, one upload, realtime), then stop staging.
 5. Publish production images (separate manifest), obtain a verified recovery point, dispatch production with `staging_run_id`, and `allow_migrations` only if migrations are pending and reviewed.
-6. After the first successful production deployment, create `initialized` only if the stack was brought up manually; enable the backup timers per `deploy/backup/FIRST-DAILY-COMMISSIONING.md`.
+6. Enable the backup timers per `deploy/backup/FIRST-DAILY-COMMISSIONING.md`. Recovery evidence is only accepted from sets created **after** the adoption record, so a first post-adoption backup (and restore rehearsal) must exist before the first migrating deployment.
 
 ## Staging procedure
 
@@ -75,7 +77,8 @@ Dispatch `action=staging-start` (checks resources, ports, isolation, then starts
 ## Production release checklist
 
 - [ ] CI run green for the exact commit; publishing run green; manifest SHA-256 recorded and backed up.
-- [ ] Staging deployment run for the same commit succeeded; shared-image rebuild reviewed.
+- [ ] Staging deployment run for the same commit succeeded and the **Staging sign-off** run (Google OAuth, admin authentication, realtime/upload) is green.
+- [ ] Production publish was a promotion: the five shared digests equal the staging-tested ones.
 - [ ] Migrations reviewed; recovery point verified (integrity and a restore-verified set); database-owner approval recorded if migrating.
 - [ ] Memory and disk gates acceptable; staging stopped.
 - [ ] Reviewers on the `production` environment approve.
@@ -89,4 +92,4 @@ Dispatch `action=staging-start` (checks resources, ports, isolation, then starts
 4. Trusted-proxy application change and tests before production traffic.
 5. Staging DNS records and Google OAuth client, Cloudinary account/namespace and database for staging.
 6. Backup-coordinator mTLS route design in Caddy.
-7. Optional: reuse tested digests for shared images; a release identity endpoint; Caddy configuration validation.
+7. Optional: signed provenance verification on the server; database identity inside backup metadata (see `SECURITY-REVIEW.md`); a release identity endpoint; a Caddy syntax check on a machine where the binary may run.
