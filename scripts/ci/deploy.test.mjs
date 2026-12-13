@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { REQUIRED_DEPLOY_JOBS, buildEvidence, buildRequestHeader, checkStagingEvidence, sharedDigests, validateDeployInputs, verifyReleaseInputs } from "./deploy-lib.mjs";
+import { REQUIRED_DEPLOY_JOBS, SHARED_TARGETS, SIGNOFF_JOB, buildEvidence, buildRequestHeader, checkSignoff, checkStagingEvidence, compareSharedDigests, sharedDigests, validateDeployInputs, validatePromotionInputs, verifyReleaseInputs } from "./deploy-lib.mjs";
 import { TARGETS, buildManifest, renderImageEnv } from "./publish-lib.mjs";
 
 const root = new URL("../../", import.meta.url);
@@ -15,12 +15,13 @@ const hasBash = spawnSync("bash", ["-c", "true"]).status === 0;
 
 const SHA = "a".repeat(40), H = "b".repeat(64);
 const dispatch = (o = {}) => ({ eventName: "workflow_dispatch", ref: "refs/heads/feature/x", githubSha: SHA, isFork: false, action: "deploy", environment: "staging", sourceSha: SHA, publishRunId: "123", manifestSha256: H, confirm: `deploy staging ${SHA.slice(0, 12)}`, ...o });
-const prodDispatch = (o = {}) => dispatch({ ref: "refs/heads/main", environment: "production", stagingRunId: "55", confirm: `deploy production ${SHA.slice(0, 12)}`, ...o });
+const prodDispatch = (o = {}) => dispatch({ ref: "refs/heads/main", environment: "production", stagingRunId: "55", signoffRunId: "66", confirm: `deploy production ${SHA.slice(0, 12)}`, ...o });
 
 test("a correct staging dispatch is accepted and production adds its extra gates", () => {
   assert.deepEqual(validateDeployInputs(dispatch()), []);
   assert.deepEqual(validateDeployInputs(prodDispatch()), []);
   assert.ok(validateDeployInputs(prodDispatch({ stagingRunId: "" })).some((p) => p.includes("staging_run_id")));
+  assert.ok(validateDeployInputs(prodDispatch({ signoffRunId: "" })).some((p) => p.includes("signoff_run_id")), "operator sign-off is mandatory for production");
   assert.ok(validateDeployInputs(prodDispatch({ ref: "refs/heads/feature/porisrom-v4" })).some((p) => p.includes("main or release")));
   assert.ok(validateDeployInputs(prodDispatch({ allowMigrations: true })).some((p) => p.includes("recovery_point_id")));
   assert.deepEqual(validateDeployInputs(prodDispatch({ allowMigrations: true, recoveryPointId: "20261201T021500Z-daily" })), []);
@@ -56,34 +57,68 @@ test("the manifest must match the commit, the environment and the publishing run
 });
 
 const okRun = { path: ".github/workflows/deploy.yml", event: "workflow_dispatch", status: "completed", conclusion: "success", head_sha: SHA, head_repository: { full_name: "luitstudio/porisrom" }, html_url: "https://github.com/luitstudio/porisrom/actions/runs/55" };
-const jobs = (bad = {}) => ({ jobs: REQUIRED_DEPLOY_JOBS.map((name) => ({ name, conclusion: bad[name] ?? "success" })) });
+const jobs = (names, bad = {}) => ({ jobs: names.map((name) => ({ name, conclusion: bad[name] ?? "success" })) });
 const staging = (over = {}) => ({ ...buildEvidence({ environment: "staging", action: "deploy", status: "succeeded", manifest: manifestFor("staging"), manifestSha256: H, releaseId: "r", runId: "55", finishedAt: "t" }), ...over });
-const gate = (evidence, run = okRun, j = jobs(), manifest = manifestFor("production")) =>
-  checkStagingEvidence({ fetchJson: async (p) => (p.includes("/jobs") ? j : run), repository: "luitstudio/porisrom", stagingRunId: "55", evidence, manifest });
+const stagingCheck = (evidence, run = okRun, j = jobs(REQUIRED_DEPLOY_JOBS), sourceSha = SHA) =>
+  checkStagingEvidence({ fetchJson: async (p) => (p.includes("/jobs") ? j : run), repository: "luitstudio/porisrom", stagingRunId: "55", evidence, sourceSha });
 
-test("production requires successful staging evidence for the same commit", async () => {
-  assert.equal((await gate(staging())).ok, true);
+test("staging evidence must be a successful deploy of the same commit with valid shared digests", async () => {
+  const good = await stagingCheck(staging());
+  assert.equal(good.ok, true);
+  assert.deepEqual(Object.keys(good.sharedDigests).sort(), [...SHARED_TARGETS].sort());
   for (const [name, result] of [
-    ["failed evidence", await gate(staging({ status: "failed" }))], ["other commit", await gate(staging({ sourceSha: "c".repeat(40) }))],
-    ["wrong env", await gate(staging({ environment: "production" }))], ["other run id", await gate(staging({ deployRunId: "99" }))],
-    ["run failed", await gate(staging(), { ...okRun, conclusion: "failure" })], ["other workflow", await gate(staging(), { ...okRun, path: ".github/workflows/verify.yml" })],
-    ["run for other commit", await gate(staging(), { ...okRun, head_sha: "c".repeat(40) })], ["fork run", await gate(staging(), { ...okRun, head_repository: { full_name: "x/y" } })],
-    ["job failed", await gate(staging(), okRun, jobs({ Deploy: "failure" }))], ["missing evidence", await gate(null)]]) assert.equal(result.ok, false, name);
+    ["failed evidence", await stagingCheck(staging({ status: "failed" }))], ["other commit", await stagingCheck(staging({ sourceSha: "c".repeat(40) }))],
+    ["wrong env", await stagingCheck(staging({ environment: "production" }))], ["other run id", await stagingCheck(staging({ deployRunId: "99" }))],
+    ["run failed", await stagingCheck(staging(), { ...okRun, conclusion: "failure" })], ["other workflow", await stagingCheck(staging(), { ...okRun, path: ".github/workflows/verify.yml" })],
+    ["run for other commit", await stagingCheck(staging(), { ...okRun, head_sha: "c".repeat(40) })], ["fork run", await stagingCheck(staging(), { ...okRun, head_repository: { full_name: "x/y" } })],
+    ["job failed", await stagingCheck(staging(), okRun, jobs(REQUIRED_DEPLOY_JOBS, { Deploy: "failure" }))], ["missing evidence", await stagingCheck(null)],
+    ["missing digest", await stagingCheck(staging({ sharedDigests: { backend: digests.backend } }))]]) assert.equal(result.ok, false, name);
 });
 
-test("rebuilt shared images are reported so a human must accept them", async () => {
-  const same = await gate(staging());
-  assert.deepEqual(same.rebuiltShared.sort(), ["admission", "backend", "finalizer", "migrate", "verifier"].filter((t) => same.rebuiltShared.includes(t)));
-  assert.equal(same.rebuiltShared.length, 0);
-  const prodDigests = { ...digests, backend: `sha256:${"9".repeat(64)}` };
-  const rebuilt = await gate(staging(), okRun, jobs(), manifestFor("production", prodDigests));
-  assert.deepEqual(rebuilt.rebuiltShared, ["backend"]);
-  assert.deepEqual(Object.keys(sharedDigests(manifestFor("staging"))).sort(), ["admission", "backend", "finalizer", "migrate", "verifier"]);
+test("production must reuse EXACTLY the staging-tested shared digests; env-specific images may differ", () => {
+  const tested = sharedDigests(manifestFor("staging"));
+  assert.deepEqual(compareSharedDigests({ tested, manifest: manifestFor("production") }), []);
+  const rebuilt = manifestFor("production", { ...digests, backend: `sha256:${"9".repeat(64)}` });
+  assert.equal(compareSharedDigests({ tested, manifest: rebuilt }).length, 1);
+  for (const t of SHARED_TARGETS) {
+    const m = manifestFor("production", { ...digests, [t]: `sha256:${"8".repeat(64)}` });
+    assert.match(compareSharedDigests({ tested, manifest: m }).join(), new RegExp(`^${t}:`), t);
+  }
+  const envSpecific = manifestFor("production", { ...digests, frontend: `sha256:${"7".repeat(64)}`, admin: `sha256:${"6".repeat(64)}` });
+  assert.deepEqual(compareSharedDigests({ tested, manifest: envSpecific }), [], "frontend and admin are environment-specific");
+  assert.ok(compareSharedDigests({ tested: undefined, manifest: manifestFor("production") }).length === SHARED_TARGETS.length);
+});
+
+test("production publishing is a promotion and staging publishing carries no promotion inputs", () => {
+  assert.deepEqual(validatePromotionInputs({ environment: "staging" }), []);
+  assert.deepEqual(validatePromotionInputs({ environment: "production", stagingDeployRunId: "5", signoffRunId: "6" }), []);
+  assert.ok(validatePromotionInputs({ environment: "production", signoffRunId: "6" }).length > 0);
+  assert.ok(validatePromotionInputs({ environment: "production", stagingDeployRunId: "5" }).length > 0);
+  assert.ok(validatePromotionInputs({ environment: "staging", stagingDeployRunId: "5" }).length > 0);
+});
+
+const signoffDoc = (over = {}) => ({ schemaVersion: 1, kind: "porisrom-staging-signoff", sourceSha: SHA, stagingRunId: "55", signoffRunId: "66", signedBy: "operator-one", checks: { googleOauth: true, adminAuthentication: true, realtimeAndUpload: true }, ...over });
+const signoffRun = { ...okRun, path: ".github/workflows/staging-signoff.yml", html_url: "https://github.com/luitstudio/porisrom/actions/runs/66" };
+const signoffCheck = (signoff, run = signoffRun, j = jobs([SIGNOFF_JOB])) =>
+  checkSignoff({ fetchJson: async (p) => (p.includes("/jobs") ? j : run), repository: "luitstudio/porisrom", signoffRunId: "66", signoff, sourceSha: SHA, stagingRunId: "55" });
+
+test("production needs an explicit operator sign-off of every manual staging check", async () => {
+  assert.equal((await signoffCheck(signoffDoc())).ok, true);
+  for (const check of ["googleOauth", "adminAuthentication", "realtimeAndUpload"]) {
+    assert.equal((await signoffCheck(signoffDoc({ checks: { googleOauth: true, adminAuthentication: true, realtimeAndUpload: true, [check]: false } }))).ok, false, check);
+    const missing = signoffDoc(); delete missing.checks[check];
+    assert.equal((await signoffCheck(missing)).ok, false, `${check} missing`);
+  }
+  for (const [name, result] of [["other commit", await signoffCheck(signoffDoc({ sourceSha: "c".repeat(40) }))], ["other staging run", await signoffCheck(signoffDoc({ stagingRunId: "1" }))],
+    ["other sign-off run", await signoffCheck(signoffDoc({ signoffRunId: "7" }))], ["no signer", await signoffCheck(signoffDoc({ signedBy: "" }))],
+    ["injected signer", await signoffCheck(signoffDoc({ signedBy: "a; rm -rf /" }))], ["failed run", await signoffCheck(signoffDoc(), { ...signoffRun, conclusion: "failure" })],
+    ["wrong workflow", await signoffCheck(signoffDoc(), { ...signoffRun, path: ".github/workflows/deploy.yml" })], ["job not green", await signoffCheck(signoffDoc(), signoffRun, jobs([SIGNOFF_JOB], { [SIGNOFF_JOB]: "failure" }))],
+    ["malformed", await signoffCheck({ kind: "other" })]]) assert.equal(result.ok, false, name);
 });
 
 test("the server request line has one strict grammar and rejects injection", () => {
-  const line = buildRequestHeader({ verb: "deploy", sourceSha: SHA, manifestSha256: H, bundleSha256: H, publishRunId: "7", migrations: true, recoveryPointId: "20261201T021500Z-daily", acceptRebuilt: false, stagingRunId: "5" });
-  assert.equal(line, `v1 deploy sha=${SHA} manifest=${H} bundle=${H} run=7 migrations=1 recovery=20261201T021500Z-daily accept=0 staging=5`);
+  const line = buildRequestHeader({ verb: "deploy", sourceSha: SHA, manifestSha256: H, bundleSha256: H, publishRunId: "7", migrations: true, recoveryPointId: "20261201T021500Z-daily", stagingRunId: "5" });
+  assert.equal(line, `v1 deploy sha=${SHA} manifest=${H} bundle=${H} run=7 migrations=1 recovery=20261201T021500Z-daily staging=5`);
   assert.equal(buildRequestHeader({ verb: "rollback" }), "v1 rollback");
   assert.throws(() => buildRequestHeader({ verb: "deploy", sourceSha: `${SHA}; reboot`, manifestSha256: H, bundleSha256: H, publishRunId: "7" }));
   assert.throws(() => buildRequestHeader({ verb: "deploy", sourceSha: SHA, manifestSha256: H, bundleSha256: H, publishRunId: "7", recoveryPointId: "../x" }));
@@ -96,11 +131,11 @@ const sourced = (body) => bash(`set +e; source '${entry}'; set +e; ${body}`);
 
 test("server entrypoint: script parses and the JS and bash request grammars agree", { skip: !hasBash }, () => {
   assert.equal(bash(`bash -n '${entry}' && bash -n '${path("deploy/server/porisrom-smoke.sh")}'`).status, 0);
-  const good = buildRequestHeader({ verb: "deploy", sourceSha: SHA, manifestSha256: H, bundleSha256: H, publishRunId: "7", migrations: true, recoveryPointId: "20261201T021500Z-daily", acceptRebuilt: true, stagingRunId: "5" });
-  const out = sourced(`parse_header '${good}' && echo "$VERB $R_SHA $R_RUN $R_MIGRATIONS $R_RECOVERY $R_ACCEPT $R_STAGING"`);
-  assert.equal(out.stdout.trim(), `deploy ${SHA} 7 1 20261201T021500Z-daily 1 5`);
+  const good = buildRequestHeader({ verb: "deploy", sourceSha: SHA, manifestSha256: H, bundleSha256: H, publishRunId: "7", migrations: true, recoveryPointId: "20261201T021500Z-daily", stagingRunId: "5" });
+  const out = sourced(`parse_header '${good}' && echo "$VERB $R_SHA $R_RUN $R_MIGRATIONS $R_RECOVERY $R_STAGING"`);
+  assert.equal(out.stdout.trim(), `deploy ${SHA} 7 1 20261201T021500Z-daily 5`);
   for (const verb of ["identify", "status", "smoke", "rollback", "staging-start", "staging-stop"]) assert.match(sourced(`parse_header 'v1 ${verb}' && echo "$VERB"`).stdout, new RegExp(verb));
-  for (const bad of ["", "v2 identify", "v1 identify; id", "v1 deploy", "v1 bash", `${good} extra`, good.replace("staging=5", "staging=$(id)"), good.replace(SHA, "../../etc/passwd"), "v1 rollback x"]) {
+  for (const bad of ["", "v2 identify", "v1 identify; id", "v1 deploy", "v1 bash", `${good} extra`, good.replace("staging=5", "staging=$(id)"), good.replace(" staging=5", " accept=1 staging=5"), good.replace(SHA, "../../etc/passwd"), "v1 rollback x"]) {
     assert.notEqual(sourced(`parse_header '${bad.replace(/'/g, "")}'; echo rc=$?`).stdout.trim(), "rc=0", bad);
   }
 });
@@ -226,4 +261,133 @@ test("the server entrypoint never adds Docker access for the deploy user and nev
   assert.doesNotMatch(e, /\beval\b|\bdocker (volume|system) (rm|prune)|compose[^\n]* down|\bdown -v\b|--volumes|rm -rf \/(var|opt|etc)|usermod|groupadd|chmod 777/);
   assert.match(e, /migrate deploy/);
   assert.doesNotMatch(e, /migrate (reset|dev|resolve)|db push/, "never reverse or rewrite migrations");
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Phase 4.1 regression tests
+
+test("server entrypoint: the promotion hash covers exactly the five shared images", { skip: !hasBash }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "promo-test-"));
+  try {
+    const sh = (f) => f.replace(/\\/g, "/");
+    const staging = join(dir, "s.env"), production = join(dir, "p.env"), rebuilt = join(dir, "r.env"), frontendOnly = join(dir, "f.env");
+    const base = renderImageEnv(manifestFor("staging"));
+    writeFileSync(staging, base); writeFileSync(production, base.replace(/porisrom-frontend@sha256:1+/, `porisrom-frontend@sha256:${"e".repeat(64)}`));
+    writeFileSync(rebuilt, base.replace(/porisrom-backend@sha256:[0-9a-f]+/, `porisrom-backend@sha256:${"9".repeat(64)}`));
+    writeFileSync(frontendOnly, base.replace(/porisrom-admin@sha256:[0-9a-f]+/, `porisrom-admin@sha256:${"d".repeat(64)}`));
+    const hash = (f) => sourced(`shared_set_hash '${sh(f)}'`).stdout.trim();
+    assert.match(hash(staging), /^[0-9a-f]{64}$/);
+    assert.equal(hash(production), hash(staging), "frontend/admin may differ between environments");
+    assert.equal(hash(frontendOnly), hash(staging));
+    assert.notEqual(hash(rebuilt), hash(staging), "a rebuilt backend must change the promotion hash");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("server entrypoint: baked origins must match the manifest, the environment file and the expected origin", { skip: !hasBash }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "origin-test-"));
+  try {
+    const sh = (f) => f.replace(/\\/g, "/");
+    const m = (env, url) => JSON.stringify({ build: { backendUrl: url, publicBackendUrl: url } }, null, 2);
+    const setup = (env, url, { metaUrl = url, envUrl = url, manifestUrl = url } = {}) => {
+      writeFileSync(join(dir, "release-manifest.json"), m(env, manifestUrl));
+      writeFileSync(join(dir, "release.meta"), `source_sha=${SHA}\nenvironment=${env}\nbackend_url=${metaUrl}\npublic_backend_url=${metaUrl}\n`);
+      writeFileSync(join(dir, "e.env"), `BACKEND_URL=${envUrl}\nNEXT_PUBLIC_BACKEND_URL=${envUrl}\n`);
+      return sourced(`build_config_problems ${env} '${sh(dir)}' '${sh(join(dir, "e.env"))}'`).stdout.trim();
+    };
+    assert.equal(setup("production", "https://api.porisrom.com"), "");
+    assert.equal(setup("staging", "https://api-staging.porisrom.com"), "");
+    assert.match(setup("production", "https://api-staging.porisrom.com"), /not the expected production origin/, "staging images must not run as production");
+    assert.match(setup("staging", "https://api.porisrom.com"), /not the expected staging origin/);
+    assert.match(setup("production", "https://api.porisrom.com", { envUrl: "https://api.other.example" }), /environment file differs/);
+    assert.match(setup("production", "https://api.porisrom.com", { manifestUrl: "https://evil.example" }), /manifest records/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("server entrypoint: a recovery point must belong to this database, not merely exist", { skip: !hasBash }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "recovery-test-"));
+  try {
+    const set = join(dir, "20261201T021500Z-daily"); mkdirSync(set);
+    const sh = (f) => f.replace(/\\/g, "/");
+    const write = (over = {}) => writeFileSync(join(set, "metadata"), Object.entries({ set_id: "20261201T021500Z-daily", created_at: "20261201T021500Z", class: "daily", postgres_image: "postgres:18.2-bookworm", state: "created", ...over }).map(([k, v]) => `${k}=${v}`).join("\n") + "\n");
+    const problems = (adopted, image = "postgres:18.2-bookworm") => sourced(`recovery_metadata_problems '${sh(set)}' ${adopted} ${image}`).stdout.trim();
+    write(); assert.equal(problems("20261101T000000Z"), "");
+    assert.match(problems("20261201T030000Z"), /predates the recorded adoption/, "a set from before adoption cannot be tied to this database");
+    assert.match(problems("20261101T000000Z", "postgres:16-alpine"), /captured from/);
+    write({ created_at: "20260101T000000Z" }); assert.match(problems("20251101T000000Z"), /does not match the set name/);
+    write({ state: "weird" }); assert.match(problems("20261101T000000Z"), /unexpected metadata state/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("bundle extraction: real tar archives with traversal, absolute paths, links and directories are rejected", { skip: !hasBash }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "tar-test-"));
+  try {
+    const sh = (f) => f.replace(/\\/g, "/");
+    const d = sh(dir);
+    const names = "release-manifest.json release.images.env release.meta compose.production.yml compose.production.images.yml";
+    const run = (script) => bash(`cd '${d}' && rm -rf w && mkdir w && cd w && for f in ${names}; do echo x > $f; done && ${script}`, {});
+    // The archive must really contain the hostile member (otherwise the test would pass vacuously).
+    const verdict = (tarArgs, hostile) => {
+      const r = run(`echo y > ../other; tar -cPf ../a.tar ${tarArgs} 2>/dev/null; tar -tf ../a.tar | grep -c -F -- '${hostile ?? "release.meta"}'; source '${entry}'; set +e; tar -tvf ../a.tar | validate_bundle_listing >/dev/null; echo rc=$?`).stdout.trim().split("\n");
+      if (hostile) assert.ok(Number(r[0]) >= 1, `the hostile member '${hostile}' was not archived`);
+      return r.pop();
+    };
+    assert.equal(verdict(names), "rc=0");
+    assert.notEqual(verdict(`${names} "$PWD/../other"`, "../other"), "rc=0", "path outside the bundle directory");
+    assert.notEqual(verdict(`${names} "$PWD/release.meta"`, "/release.meta"), "rc=0", "absolute path");
+    assert.notEqual(verdict(`${names} --transform 's,^release.meta$,../release.meta,'`, "../release.meta"), "rc=0", "traversal through a member name");
+    assert.notEqual(verdict(`${names} --transform 's,^release.meta$,/tmp/release.meta,'`, "/tmp/release.meta"), "rc=0", "absolute member name");
+    assert.notEqual(verdict(`${names} .`, "./"), "rc=0", "directory entries");
+    assert.notEqual(verdict(names.replace("release.meta", "")), "rc=0", "missing required member");
+    assert.notEqual(verdict(`${names} --transform 's,^release.meta$,release.sh,'`, "release.sh"), "rc=0", "unlisted file name");
+    // Links are the classic extraction attack. Creating a symlink needs privileges on some Windows hosts, so the
+    // check is made when it can be created and always covered by the synthetic listing test above.
+    const linked = run(`ln -s /etc/shadow evil 2>/dev/null && tar -cf ../l.tar ${names} evil && source '${entry}'; set +e; tar -tvf ../l.tar | validate_bundle_listing >/dev/null; echo rc=$?`);
+    if (/rc=\d/.test(linked.stdout)) assert.notEqual(linked.stdout.trim().split("\n").pop(), "rc=0", "symlink");
+    const hard = run(`ln release.meta hardlink 2>/dev/null && tar -cf ../h.tar ${names} hardlink && source '${entry}'; set +e; tar -tvf ../h.tar | validate_bundle_listing >/dev/null; echo rc=$?`);
+    if (/rc=\d/.test(hard.stdout)) assert.notEqual(hard.stdout.trim().split("\n").pop(), "rc=0", "hardlink");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("the entrypoint enforces adoption identity, interruption safety and fail-closed rollback", () => {
+  const e = read("deploy/server/porisrom-deploy-entrypoint");
+  // identity: the database may only be touched after the volume and the cluster are proven to be the adopted ones
+  assert.match(e, /verify_volume_identity/); assert.match(e, /verify_database_identity/);
+  assert.ok(e.indexOf("verify_volume_identity\n  \"${COMPOSE[@]}\" up -d --wait --wait-timeout 120 postgres") > 0, "volume check must precede starting PostgreSQL");
+  assert.match(e, /refusing to let Compose create an empty replacement database/);
+  assert.match(e, /\[\[ -f \$STATE\/initialized && -f \$STATE\/identity \]\]/);
+  assert.match(e, /adopt-record/);
+  // adopt-record is local-only: the SSH grammar cannot reach it
+  assert.doesNotMatch(e.slice(e.indexOf("parse_header()"), e.indexOf("# validate_bundle_listing")), /adopt/);
+  // interruption: detached worker, ignored HUP/PIPE, IN_PROGRESS blocks further requests
+  assert.match(e, /trap '' HUP PIPE; exec/); assert.match(e, /IN_PROGRESS/); assert.match(e, /tail -n \+1 -f --pid=/);
+  assert.match(e, /die "a previous operation did not finish/);
+  // rollback: status AND identical migration sets AND readable images, otherwise refusal
+  assert.match(e, /migration_listing_hash "\$target"/); assert.match(e, /different migration sets/); assert.match(e, /cannot read the previous release migration set/);
+  // recovery evidence is tied to the adoption time and a restore-verified set taken after it
+  assert.match(e, /recovery_metadata_problems/); assert.match(e, /taken after this database was adopted/);
+  // promotion enforced again on the server
+  assert.match(e, /"shared_set":/); assert.match(e, /exact shared images is recorded on this server/);
+});
+
+test("publish workflow promotes shared images in production and verifies baked configuration", () => {
+  const w = read(".github/workflows/publish-images.yml");
+  assert.match(w, /staging_deploy_run_id:/); assert.match(w, /staging_signoff_run_id:/);
+  assert.match(w, /deploy-cli\.mjs verify-promotion/);
+  assert.match(w, /id: build\n\s+if: steps\.promo\.outputs\.promoted != 'true'/, "shared images must not be rebuilt for production");
+  assert.match(w, /steps\.promo\.outputs\.promoted == 'true' && steps\.promo\.outputs\.digest \|\| steps\.build\.outputs\.digest/);
+  assert.match(w, /Verify the baked build configuration/);
+  assert.ok(w.indexOf("verify-promotion") < w.indexOf("Build and push by digest"), "promotion is verified before anything is pushed");
+  // promoted digests still pass image verification and the scan, which run for all seven targets
+  assert.match(w, /scan:[\s\S]+target: \[backend, frontend, admin, migrate, admission, verifier, finalizer\]/);
+});
+
+test("sign-off workflow is manual, protected, secret-free and records the operator", () => {
+  const w = read(".github/workflows/staging-signoff.yml");
+  assert.match(w, /^on:\n  workflow_dispatch:/m);
+  assert.match(w, /environment: staging-signoff/);
+  assert.doesNotMatch(w, /\$\{\{\s*secrets\./); assert.doesNotMatch(w, /: write/);
+  for (const input of ["google_oauth", "admin_authentication", "realtime_and_upload"]) assert.match(w, new RegExp(`${input}:`));
+  const d = read(".github/workflows/deploy.yml");
+  assert.doesNotMatch(d, /accept_rebuilt/, "the rebuilt-shared-image escape hatch is gone");
+  assert.match(d, /signoff_run_id:/); assert.match(d, /staging-signoff/);
 });
