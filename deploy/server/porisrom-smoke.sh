@@ -10,6 +10,8 @@
 #   edge   the public https hostnames, resolved to 127.0.0.1 so the request still passes through Caddy on this host
 #   public the public https hostnames over the real network
 # Exit status: 0 all checks passed, 1 at least one failed, 2 usage error.
+# pass() and fail() always succeed, so `[[ test ]] && pass || fail` below is a safe if/else.
+# shellcheck disable=SC2015
 set -uo pipefail
 export PATH="/usr/local/bin:/usr/bin:/bin:$PATH"
 
