@@ -57,3 +57,13 @@ apps/backend/private-uploads/
 *.key
 *.pfx
 *.p12
+
+# Local review captures, preview builds and ad-hoc release packages. These are documented exclusions
+# from release candidates (docs/audit/v4-release/18-FINAL-RELEASE-CANDIDATE.md); ignoring them only keeps
+# `git add .` from sweeping them in, it deletes nothing.
+/artifacts/
+/release-artifacts/
+/frontend-production-release-*.zip
+
+# One-off Vitest configs created for a single local run.
+apps/*/vitest.*.temp.mjs
