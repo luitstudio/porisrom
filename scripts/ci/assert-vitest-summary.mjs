@@ -73,6 +73,9 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
   console.log(md);
   if (problems.length > 0) {
     for (const p of problems) console.error(`::error title=${label}::${p}`);
+    // Diagnostics: the tail of the captured log (Vitest output only; the harness never prints credentials).
+    const tail = stripAnsi(text).split(/\r?\n/).filter((l) => l.trim()).slice(-25).join("\n").slice(-1800);
+    console.error(`::error title=${label} (last log lines)::${tail.replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A")}`);
     process.exit(1);
   }
 }

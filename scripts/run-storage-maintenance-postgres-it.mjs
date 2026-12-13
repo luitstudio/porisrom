@@ -28,7 +28,8 @@ function run(command, args, options = {}) {
     let stdout = ""; let stderr = "";
     child.stdout.on("data", chunk => { stdout += chunk; }); child.stderr.on("data", chunk => { stderr += chunk; });
     child.on("error", reject);
-    child.on("exit", code => {
+    // "close" (not "exit") so every stdout/stderr chunk, including the final Vitest summary, is collected first.
+    child.on("close", code => {
       if (options.echoOutput && stdout) process.stdout.write(stdout);
       if (options.echoOutput && stderr) process.stderr.write(stderr);
       code === 0 ? resolveRun(stdout.trim()) : options.allowFailure ? resolveRun(null) : reject(Error(`${command} ${args.join(" ")} failed (${code}): ${stderr.slice(-2000)}`));
