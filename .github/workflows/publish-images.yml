@@ -11,8 +11,11 @@ name: Publish images
 #
 # Release integrity
 #   * Phase 1 pushes each image BY DIGEST ONLY (untagged), then verifies the pushed bytes.
-#   * Phase 2 runs only if all seven succeeded: it writes the release manifest and only then applies the
-#     immutable tags. An incomplete publish therefore leaves untagged digests and NO tags and NO manifest.
+#   * Every digest is scanned with a pinned Trivy (report-only for findings; a scanner failure fails the run).
+#   * Phase 2 runs only if all seven were published and scanned: it validates the release manifest, checks
+#     every tag for collisions, and only then applies the immutable tags. An incomplete publish therefore
+#     leaves untagged digests and NO tags and NO manifest. Tags alone never authorize a deployment: a
+#     deployment must verify the manifest and the successful publishing run (publish-cli verify-manifest).
 #   * `latest` is never published. Existing tags are never moved.
 on:
   workflow_dispatch:
@@ -189,9 +192,73 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  scan:
+    name: Scan (${{ matrix.target }})
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read # pull the private image by digest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [backend, frontend, admin, migrate, admission, verifier, finalizer]
+    env:
+      TARGET: ${{ matrix.target }}
+      # Pinned Trivy CLI. The SHA-256 is the published value for trivy_0.77.0_Linux-64bit.tar.gz, confirmed
+      # against an independent download. Update both together, never one without the other.
+      TRIVY_VERSION: "0.77.0"
+      TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24.11.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: digest-${{ matrix.target }}
+          path: digests
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Install pinned Trivy (checksum-verified)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o trivy.tar.gz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  trivy.tar.gz" | sha256sum --check --strict -
+          mkdir trivy-bin && tar -xzf trivy.tar.gz -C trivy-bin trivy
+          ./trivy-bin/trivy --version
+      # REPORT-ONLY: --exit-code 0 means findings never fail this step. A non-zero exit therefore means the
+      # scanner itself failed (download, database, registry access) and is reported as such.
+      - name: Scan the published digest (scanner failures fail; findings do not)
+        run: |
+          set -euo pipefail
+          reference="$(node -e 'const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(d.name+"@"+d.digest)' "digests/digest-${TARGET}.json")"
+          echo "REFERENCE=${reference}" >> "$GITHUB_ENV"
+          if ! ./trivy-bin/trivy image --quiet --no-progress --scanners vuln --severity CRITICAL,HIGH \
+              --format json --output "trivy-${TARGET}.json" --exit-code 0 "$reference"; then
+            echo "::error title=Scanner execution failure (${TARGET})::Trivy exited abnormally. This is a scanner failure, not a vulnerability finding."
+            exit 1
+          fi
+      - name: Summarise findings (report-only)
+        run: node scripts/ci/trivy-summary.mjs --report "trivy-${TARGET}.json" --target "${TARGET}" --reference "${REFERENCE}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !cancelled() }}
+        with:
+          name: trivy-${{ matrix.target }}
+          path: trivy-${{ matrix.target }}.json
+          if-no-files-found: warn
+          retention-days: 30
+
   tag:
     name: Manifest and immutable tags
-    needs: publish
+    needs: [publish, scan]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -218,25 +285,35 @@ jobs:
           merge-multiple: true
       - name: Assemble the release manifest (fails unless all seven images are present)
         run: node scripts/ci/publish-cli.mjs manifest --digests-dir digests --out release/release-manifest.json
+      - name: Validate the manifest before touching any tag
+        run: node scripts/ci/publish-cli.mjs verify-manifest --manifest release/release-manifest.json
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - name: Apply immutable tags (never moves an existing tag)
+      - name: Apply immutable tags (all collisions are checked before any tag is written)
         run: |
           set -euo pipefail
-          jq -r '.images[] | .name as $n | .digest as $d | .tags[] | "\($n) \(.) \($d)"' release/release-manifest.json | while read -r name tag digest; do
-            case "$tag" in latest*) echo "::error::refusing to publish a latest tag"; exit 1 ;; esac
+          jq -r '.images[] | .name as $n | .digest as $d | .tags[] | "\($n) \(.) \($d)"' release/release-manifest.json > release/tags.txt
+          # Preflight: read-only. Any collision aborts BEFORE a single tag is written.
+          conflicts=0
+          while read -r name tag digest; do
+            case "$tag" in latest*) echo "::error::refusing to publish a latest tag"; conflicts=1; continue ;; esac
             existing="$(docker buildx imagetools inspect "${name}:${tag}" --format '{{.Manifest.Digest}}' 2>/dev/null || true)"
             if [ -n "$existing" ] && [ "$existing" != "$digest" ]; then
-              echo "::error::${name}:${tag} already exists with a different digest ($existing); published tags are immutable"; exit 1
+              echo "::error::${name}:${tag} already exists with a different digest ($existing); published tags are immutable"; conflicts=1
             fi
+          done < release/tags.txt
+          [ "$conflicts" -eq 0 ] || exit 1
+          # Apply. Idempotent: a re-run after a partial failure skips tags that already point at the right digest.
+          while read -r name tag digest; do
+            existing="$(docker buildx imagetools inspect "${name}:${tag}" --format '{{.Manifest.Digest}}' 2>/dev/null || true)"
             if [ -z "$existing" ]; then docker buildx imagetools create --tag "${name}:${tag}" "${name}@${digest}"; fi
             resolved="$(docker buildx imagetools inspect "${name}:${tag}" --format '{{.Manifest.Digest}}')"
             [ "$resolved" = "$digest" ] || { echo "::error::${name}:${tag} resolves to $resolved, expected $digest"; exit 1; }
             echo "tagged ${name}:${tag} -> ${digest}"
-          done
+          done < release/tags.txt
       - name: Render Compose image environment file (digest references)
         run: node scripts/ci/publish-cli.mjs env-file --manifest release/release-manifest.json --out release/release.images.env
       - name: Release summary
@@ -250,20 +327,22 @@ jobs:
             echo "|---|---|---|"
             jq -r '.images[] | "| `\(.name)` | `\(.digest)` | \(.tags | map("`" + . + "`") | join(", ")) |"' release/release-manifest.json
             echo ""
-            echo "Manifest SHA-256: \`$(sha256sum release/release-manifest.json | cut -d' ' -f1)\`"
+            echo "Manifest SHA-256: \`$(sha256sum release/release-manifest.json | cut -d' ' -f1)\` (record this with the manifest; deployments verify it)"
           } >> "$GITHUB_STEP_SUMMARY"
+          (cd release && sha256sum release-manifest.json > release-manifest.json.sha256)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-manifest-${{ inputs.source_sha }}-${{ inputs.environment }}
           path: |
             release/release-manifest.json
+            release/release-manifest.json.sha256
             release/release.images.env
           if-no-files-found: error
           retention-days: 90
 
   release-status:
     name: Release status
-    needs: [gate, publish, tag]
+    needs: [gate, publish, scan, tag]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
