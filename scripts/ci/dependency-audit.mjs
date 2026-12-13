@@ -2,10 +2,15 @@
 //
 //   node scripts/ci/dependency-audit.mjs [--fail-on critical|high]
 //
-// * Production dependencies (`pnpm audit --prod`) are the GATE: the script exits 1 when the
-//   production tree contains an advisory at or above the --fail-on severity (default: critical).
-//   Remaining lower-severity production findings are reported but do not fail the run.
-// * Development-tooling dependencies (`pnpm audit --dev`) are reported separately and never gate.
+// Two audits are run and three views are reported:
+// * FULL audit (`pnpm audit`): every dependency in the lockfile, production and development together.
+//   Reported for completeness; it does not gate.
+// * PRODUCTION audit (`pnpm audit --prod`): the GATE. The script exits 1 when the production tree
+//   contains an advisory at or above the --fail-on severity (default: critical). Remaining
+//   lower-severity production findings are reported but do not fail the run.
+// * DEVELOPMENT-ONLY view: advisories present in the full audit and absent from the production audit.
+//   (`pnpm audit --dev` is deliberately not used: it also lists packages shared with production, so its
+//   totals overlap with the production gate and would mislabel production findings as development.)
 // * The gate fails CLOSED: if the audit endpoint is unreachable or returns something this script
 //   cannot parse, the run fails (exit 2) rather than reporting a clean result.
 import { spawnSync } from "node:child_process";
@@ -23,7 +28,8 @@ if (!["critical", "high"].includes(failOn)) {
 
 const windows = process.platform === "win32";
 function audit(scope) {
-  const result = spawnSync(windows ? "pnpm.cmd" : "pnpm", ["audit", `--${scope}`, "--json"], {
+  const flag = scope === "full" ? [] : [`--${scope}`];
+  const result = spawnSync(windows ? "pnpm.cmd" : "pnpm", ["audit", ...flag, "--json"], {
     encoding: "utf8", maxBuffer: 64 * 1024 * 1024, shell: windows,
   });
   let report;
@@ -32,7 +38,7 @@ function audit(scope) {
   // A usable report always carries per-severity totals.
   const totals = report?.metadata?.vulnerabilities;
   if (!totals || typeof totals !== "object" || !report.advisories) {
-    console.error(`pnpm audit --${scope} did not return a usable report (exit ${result.status}).`);
+    console.error(`pnpm audit (${scope}) did not return a usable report (exit ${result.status}).`);
     console.error(String(result.stderr || result.stdout || "").slice(0, 2000));
     process.exit(2);
   }
@@ -50,12 +56,16 @@ function audit(scope) {
   return { scope, report, advisories, counts };
 }
 
+const full = audit("full");
 const prod = audit("prod");
-const dev = audit("dev");
+const prodKeys = new Set(prod.advisories.map((a) => `${a.module}|${a.url}`));
+const devOnlyAdvisories = full.advisories.filter((a) => !prodKeys.has(`${a.module}|${a.url}`));
+const dev = { advisories: devOnlyAdvisories, counts: Object.fromEntries(SEVERITIES.map((s) => [s, devOnlyAdvisories.filter((a) => a.severity === s).length])) };
 
 mkdirSync("tmp/audit", { recursive: true });
+writeFileSync(join("tmp/audit", "full.json"), JSON.stringify(full.report, null, 2));
 writeFileSync(join("tmp/audit", "prod.json"), JSON.stringify(prod.report, null, 2));
-writeFileSync(join("tmp/audit", "dev.json"), JSON.stringify(dev.report, null, 2));
+writeFileSync(join("tmp/audit", "dev-only-advisories.json"), JSON.stringify(dev.advisories, null, 2));
 
 const rank = (s) => SEVERITIES.indexOf(s);
 const gateSeverities = SEVERITIES.slice(0, rank(failOn) + 1);
@@ -70,20 +80,23 @@ const list = (advisories) => advisories.length === 0 ? "_None._\n" :
 const md = [
   "## Dependency security",
   "",
-  `Gate: **production dependencies, fail on ${failOn}${failOn === "high" ? " or above" : ""}**. Development tooling is reported separately and does not gate.`,
+  `Gate: **production-only audit, fail on ${failOn}${failOn === "high" ? " or above" : ""}**. The full audit and the development-only view are reported for visibility and do not gate.`,
   "",
   `| Scope | ${SEVERITIES.join(" | ")} |`,
   `|---|${SEVERITIES.map(() => "---").join("|")}|`,
-  row("Production (gate)", prod.counts),
-  row("Development tooling (report only)", dev.counts),
+  row("Full dependency audit (production + development, report only)", full.counts),
+  row("Production audit (**gate**)", prod.counts),
+  row("Development-only (in full audit, not in production; report only)", dev.counts),
   "",
   blocking.length === 0
     ? `**Gate result: PASS** — no production advisory at ${failOn}${failOn === "high" ? " or above" : ""} severity.`
     : `**Gate result: FAIL** — ${blocking.length} production advisor${blocking.length === 1 ? "y" : "ies"} at ${failOn}${failOn === "high" ? " or above" : ""} severity.`,
   "",
-  "<details><summary>Production findings (all severities)</summary>", "", list(prod.advisories), "</details>",
+  "<details><summary>Production findings (gate scope, all severities)</summary>", "", list(prod.advisories), "</details>",
   "",
-  "<details><summary>Development-tooling findings (report only)</summary>", "", list(dev.advisories), "</details>",
+  "<details><summary>Development-only findings (report only)</summary>", "", list(dev.advisories), "</details>",
+  "",
+  "<details><summary>Full audit findings (production + development, report only)</summary>", "", list(full.advisories), "</details>",
   "",
 ].join("\n");
 
