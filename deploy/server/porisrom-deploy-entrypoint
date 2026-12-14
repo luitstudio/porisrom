@@ -37,6 +37,11 @@ readonly IMAGE_VARS_REAL='PORISROM_BACKEND_IMAGE PORISROM_FRONTEND_IMAGE PORISRO
 readonly SHARED_IMAGE_VARS='PORISROM_BACKEND_IMAGE|PORISROM_MIGRATE_IMAGE|PORISROM_ADMISSION_IMAGE|PORISROM_VERIFIER_IMAGE|PORISROM_FINALIZER_IMAGE'
 readonly RECOVERY_RE='[0-9]{8}T[0-9]{6}Z-(daily|weekly|monthly)'
 readonly POSTGRES_DATA_MOUNT=/var/lib/postgresql
+readonly GH_BIN=/usr/bin/gh
+readonly ATTEST_REPO='luitstudio/porisrom'
+readonly ATTEST_SIGNER_WORKFLOW='luitstudio/porisrom/.github/workflows/publish-images.yml'
+readonly ATTEST_MODE_FILE=$ENV_DIR/attestation.mode   # root-owned; 'enforce' (default when absent) or 'audit'
+readonly ATTEST_TOKEN_FILE=$ENV_DIR/attestation.gh-token # optional read-only token for the attestation API (root, 0600)
 
 log() { printf '[porisrom-deploy] %s\n' "$*" || true; }
 die() { printf '[porisrom-deploy] ERROR: %s\n' "$*" >&2 || true; exit "${2:-1}"; }
@@ -180,6 +185,35 @@ recovery_identity_problems() {
   fi
 }
 
+# verify_attestations <release dir> <source sha>: cryptographic release authorization. Every one of the seven image
+# digests must carry a GitHub artifact attestation (Sigstore, keyless; no signing secret exists anywhere) that was
+# produced by THIS repository's publish-images workflow for exactly that digest and source commit. A compromised
+# deploy key can therefore name only digests the publishing workflow actually built; an arbitrary image that merely
+# exists in the organisation namespace has no such attestation and is refused. Mode 'audit' (explicit, root-owned
+# file) logs failures but does not block; it exists only to bootstrap staging and is never the default.
+verify_attestations() {
+  local dir=$1 sha=$2 mode=enforce var ref failed=0 token=''
+  [[ -f $ATTEST_MODE_FILE ]] && mode=$(tr -d ' \r\n' < "$ATTEST_MODE_FILE")
+  [[ $mode == enforce || $mode == audit ]] || { log "invalid $ATTEST_MODE_FILE; treating as enforce"; mode=enforce; }
+  if [[ ! -x $GH_BIN ]]; then
+    log "attestation verification unavailable: $GH_BIN is not installed"; failed=1
+  else
+    [[ -f $ATTEST_TOKEN_FILE ]] && token=$(<"$ATTEST_TOKEN_FILE")
+    for var in $IMAGE_VARS_REAL; do
+      ref=$(env_value "$dir/release.images.env" "$var")
+      if ! GH_TOKEN=$token GH_PROMPT_DISABLED=1 "$GH_BIN" attestation verify "oci://$ref" --repo "$ATTEST_REPO" \
+        --signer-workflow "$ATTEST_SIGNER_WORKFLOW" --source-digest "$sha" --deny-self-hosted-runners >/dev/null 2>"$WORK/attest-$var.err"; then
+        log "no valid attestation for $var ($ref): $(head -c 300 "$WORK/attest-$var.err" | tr '\n' ' ')"; failed=1
+      fi
+    done
+  fi
+  if ((failed)); then
+    [[ $mode == audit ]] && { log "attestation mode is 'audit': continuing WITHOUT cryptographic release authorization"; return 0; }
+    return 1
+  fi
+  log 'attestations verified for all seven images (repository, signer workflow, source commit, digest)'
+}
+
 # ---------------------------------------------------------------- environment-specific context
 
 setup_context() {
@@ -187,7 +221,7 @@ setup_context() {
   [[ $ENV_NAME == staging || $ENV_NAME == production ]] || die "environment must be staging or production" 64
   STATE="$STATE_ROOT/$ENV_NAME"; RELEASES="$RELEASE_ROOT/$ENV_NAME"; ENV_FILE="$ENV_DIR/$ENV_NAME.env"
   PG_VOLUME_SUFFIX=production_postgres_18
-  if [[ $ENV_NAME == production ]]; then PROJECT=porisrom-production; MIN_AVAIL_KIB=1572864; else PROJECT=porisrom-staging; MIN_AVAIL_KIB=3774874; fi
+  if [[ $ENV_NAME == production ]]; then PROJECT=porisrom-production; MIN_AVAIL_KIB=1572864; else PROJECT=porisrom-staging; MIN_AVAIL_KIB=4194304; fi
   PG_VOLUME="${PROJECT}_${PG_VOLUME_SUFFIX}"
   MUTATED=0
 }
@@ -437,6 +471,7 @@ cmd_deploy() {
   for var in $IMAGE_VARS_REAL; do ref=$(env_value "$rel/release.images.env" "$var"); grep -qF "\"reference\": \"$ref\"" "$rel/release-manifest.json" || die "manifest does not contain the reference for $var" 65; done
   [[ $(meta_value "$rel/release.meta" source_sha) == "$R_SHA" && $(meta_value "$rel/release.meta" environment) == "$ENV_NAME" ]] || die 'release.meta disagrees with the request' 65
   problems=$(build_config_problems "$ENV_NAME" "$rel" "$ENV_FILE"); [[ -z $problems ]] || { printf '%s\n' "$problems" >&2; die 'baked build configuration does not match this environment' 65; }
+  verify_attestations "$rel" "$R_SHA" || die 'release images are not cryptographically authorized by the publishing workflow (see docs/deploy/SECURITY-REVIEW.md)' 65
   SHARED_SET=$(shared_set_hash "$rel/release.images.env")
   if [[ $ENV_NAME == production ]]; then
     [[ $R_STAGING != - ]] || die 'production requires the staging run id' 64

@@ -18,13 +18,13 @@
 |---|---|---|
 | postgres | 1024 MiB / 1.0 CPU | 512 MiB / 0.5 |
 | backend | 768 / 1.0 | 512 / 0.75 |
-| frontend | 768 / 1.0 | 384 / 0.5 |
+| frontend | 768 / 1.0 | 768 / 0.5 |
 | admin | 512 / 0.5 | 256 / 0.25 |
 | admission | 256 / 0.5 | 128 / 0.25 |
 | verifier | 256 / 0.5 | 192 / 0.25 |
-| finalizer | 128 / 0.25 | 96 / 0.25 |
-| **Total** | **3712 MiB**, 4.75 CPU | **2080 MiB**, 2.75 CPU |
+| finalizer | 192 / 0.25 | 192 / 0.25 |
+| **Total** | **3776 MiB**, 4.75 CPU | **2560 MiB**, 2.75 CPU |
 
-Host: 7.7 GiB RAM (about 7900 MiB), 2 GiB swap, 2 vCPU. Both stacks at their ceilings use about 5790 MiB, leaving roughly 2100 MiB for the OS, Docker, Caddy and page cache; 5.4 GiB was available at inspection (with whatever currently runs). CPU limits are oversubscribed by design (limits are ceilings); concurrent heavy use would be slow, not unsafe.
+Host: 7.7 GiB RAM (about 7900 MiB), 2 GiB swap, 2 vCPU. Both stacks at their ceilings use about 6340 MiB, leaving roughly 1550 MiB for the OS, Docker, Caddy and page cache; 5.4 GiB was available at inspection (with whatever currently runs). CPU limits are oversubscribed by design (limits are ceilings); concurrent heavy use would be slow, not unsafe.
 
-Server gates (in the entrypoint): production deploy needs MemAvailable of at least 1.5 GiB; staging needs 3.6 GiB (its ceiling plus 1.5 GiB headroom); both need 10 GiB free under `/var/lib/docker` and swap less than half used. **Policy:** run staging only while verifying a release, stop it before the production deployment, and do not rely on staging limits being sufficient until measured (`docker stats` during the first staging run). The Next.js limits (384 MiB staging) are the least certain and may OOM; raise them rather than disabling the check.
+Server gates (in the entrypoint): production deploy needs MemAvailable of at least 1.5 GiB; staging needs 4.0 GiB (its 2560 MiB ceiling plus 1.5 GiB headroom); both need 10 GiB free under `/var/lib/docker` and swap less than half used. **Policy:** run staging only while verifying a release, stop it before the production deployment, and do not rely on staging limits being sufficient until measured (`docker stats` during the first staging run). **Phase 5.2 observations** (production, read-only, supplied by the operator): frontend 618.3 MiB of 768 MiB (80%), finalizer 120.8 MiB of 128 MiB (94%; OOMKilled=false, RestartCount=0). The finalizer ceiling was therefore too tight and is raised to 192 MiB in both environments; the staging frontend ceiling of 384 MiB could not have held a Next.js server that already uses 618 MiB and is raised to 768 MiB (mirroring production). The production frontend stays at 768 MiB; re-measure with `docker stats --no-stream` after a representative staging run and raise it (for example to 1 GiB) only if usage stays above about 85%. Applying a raised production limit requires redeploying the production stack; live containers were not modified.

@@ -13,7 +13,8 @@
 #      admission and the workers have no host port.
 #   4. Only digest-pinned images from a manifest published for environment `staging`.
 #
-# Resource ceilings below total 2080 MiB (production totals 3712 MiB). `restart: "no"` keeps staging on demand:
+# Resource ceilings below total 2560 MiB (production totals 3776 MiB; staging frontend/finalizer mirror production
+# after observing 618 MiB of 768 MiB and 121 MiB of 128 MiB in production). `restart: "no"` keeps staging on demand:
 # it never starts by itself after a reboot, and `stop` (never `down -v`) preserves staging data.
 name: porisrom-staging
 
@@ -37,7 +38,7 @@ services:
     cpus: 0.25
   finalizer:
     restart: "no"
-    mem_limit: 96m
+    mem_limit: 192m
     cpus: 0.25
   frontend:
     restart: "no"
@@ -45,7 +46,7 @@ services:
       # Selects the fixed staging hostname set (src/lib/site-domains.ts); never derived from a request header.
       PORISROM_SITE_ENV: staging
     ports: !override ["127.0.0.1:3300:3000"]
-    mem_limit: 384m
+    mem_limit: 768m
     cpus: 0.5
   admin:
     restart: "no"

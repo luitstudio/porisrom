@@ -257,7 +257,7 @@ test("staging override isolates the stack and keeps it on demand", () => {
   assert.doesNotMatch(c, /127\.0\.0\.1:(3000|3001|3100|4000):/, "staging must never bind a production loopback port");
   assert.equal((c.match(/restart: "no"/g) ?? []).length, 7);
   const mib = [...c.matchAll(/mem_limit: (\d+)m/g)].reduce((sum, m) => sum + Number(m[1]), 0);
-  assert.equal(mib, 2080);
+  assert.equal(mib, 2560);
 });
 
 test("the server entrypoint never adds Docker access for the deploy user and never deletes data", () => {
@@ -330,6 +330,49 @@ test("server entrypoint: a recovery point must belong to this database, not mere
     // A missing or malformed adopted identity fails closed instead of matching an empty value.
     write(); assert.match(problems("20261101T000000Z", undefined, "", ""), /missing or malformed/);
     assert.match(problems("20261101T000000Z", undefined, "abc", "porisrom"), /missing or malformed/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("server entrypoint: images must carry a valid attestation from the publishing workflow (fail closed)", { skip: !hasBash }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "attest-test-"));
+  try {
+    const d = dir.replace(/\\/g, "/");
+    const hex = (c) => c.repeat(64);
+    const vars = ["BACKEND", "FRONTEND", "ADMIN", "MIGRATE", "ADMISSION", "VERIFIER", "FINALIZER"];
+    writeFileSync(join(dir, "release.images.env"), vars.map((v, i) => `PORISROM_${v}_IMAGE=ghcr.io/luitstudio/porisrom-${v.toLowerCase()}@sha256:${hex("abcdef1"[i])}`).join("\n") + "\n");
+    mkdirSync(join(dir, "work"));
+    const stub = `#!/usr/bin/env bash\necho "$*" >> '${d}/gh.log'\n[[ -n \${FAKE_GH_FAIL_ON:-} && "$*" == *"$FAKE_GH_FAIL_ON"* ]] && { echo 'verification failed' >&2; exit 1; }\nexit 0\n`;
+    writeFileSync(join(dir, "gh"), stub, { mode: 0o755 });
+    // A copy of the entrypoint wired to the stub and a scratch /etc/porisrom (the real paths are readonly constants).
+    const copy = join(dir, "entry.sh");
+    writeFileSync(copy, readFileSync(entry, "utf8").replace("readonly GH_BIN=/usr/bin/gh", `readonly GH_BIN=${d}/gh`).replace("readonly ENV_DIR=/etc/porisrom", `readonly ENV_DIR=${d}`));
+    const run = (env = {}, extra = "") => bash(`set +e; source '${d}/entry.sh'; set +e; WORK='${d}/work'; ${extra} verify_attestations '${d}' ${"a".repeat(40)}; echo "rc=$?"`, env);
+    const ok = run();
+    assert.match(ok.stdout, /rc=0/); assert.match(ok.stdout, /attestations verified/);
+    const calls = readFileSync(join(dir, "gh.log"), "utf8").trim().split("\n");
+    assert.equal(calls.length, 7, "every one of the seven images is verified");
+    for (const c of calls) {
+      assert.match(c, /^attestation verify oci:\/\/ghcr\.io\/luitstudio\/porisrom-[a-z]+@sha256:[0-9a-f]{64} /);
+      assert.match(c, /--repo luitstudio\/porisrom /); assert.match(c, /--signer-workflow luitstudio\/porisrom\/\.github\/workflows\/publish-images\.yml /);
+      assert.match(c, new RegExp(`--source-digest ${"a".repeat(40)} `)); assert.match(c, /--deny-self-hosted-runners/);
+    }
+    // One image without a valid attestation blocks the whole release.
+    assert.match(run({ FAKE_GH_FAIL_ON: "porisrom-finalizer" }).stdout, /no valid attestation for PORISROM_FINALIZER_IMAGE[\s\S]*rc=1/);
+    // Missing gh fails closed.
+    writeFileSync(join(dir, "entry2.sh"), readFileSync(copy, "utf8").replace(`readonly GH_BIN=${d}/gh`, `readonly GH_BIN=${d}/missing-gh`));
+    const noGh = bash(`set +e; source '${d}/entry2.sh'; set +e; WORK='${d}/work'; verify_attestations '${d}' ${"a".repeat(40)}; echo "rc=$?"`);
+    assert.match(noGh.stdout, /not installed[\s\S]*rc=1/);
+    // Audit mode is an explicit root-owned decision, and an unknown mode value is treated as enforce.
+    writeFileSync(join(dir, "attestation.mode"), "audit\n");
+    assert.match(run({ FAKE_GH_FAIL_ON: "porisrom-backend" }).stdout, /WITHOUT cryptographic release authorization[\s\S]*rc=0/);
+    writeFileSync(join(dir, "attestation.mode"), "off\n");
+    assert.match(run({ FAKE_GH_FAIL_ON: "porisrom-backend" }).stdout, /treating as enforce[\s\S]*rc=1/);
+    // The deploy path calls it before anything is pulled or promoted, and the workflow produces the attestation.
+    const e = readFileSync(entry, "utf8");
+    assert.ok(e.indexOf('verify_attestations "$rel" "$R_SHA"') > 0 && e.indexOf('verify_attestations "$rel" "$R_SHA"') < e.indexOf("docker pull --quiet"));
+    const pub = read(".github/workflows/publish-images.yml");
+    assert.match(pub, /actions\/attest-build-provenance@[0-9a-f]{40} # v3\.2\.0/); assert.match(pub, /push-to-registry: true/);
+    assert.match(pub, /id-token: write/); assert.match(pub, /attestations: write/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
