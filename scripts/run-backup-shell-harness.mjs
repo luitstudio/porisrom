@@ -16,6 +16,14 @@ const fixture = join(root, "fixture.sh");
 let cleaned = false;
 
 const run = (args, options = {}) => execFile("docker", args, { cwd: repo, windowsHide: true, maxBuffer: 1024 * 1024 * 8, ...options });
+// On Linux the labelled container writes root-owned files (mode 0600/0700, as the production script requires) into the
+// bind-mounted fixture. Once a container has exited, hand ONLY this temporary fixture back to the invoking user (real
+// UID/GID, in a labelled auto-removed container confined to the fixture) so the host side can read results and clean up.
+// The production script and its permissions are untouched; nothing is made world-readable.
+async function restoreFixtureOwnership() {
+  if (typeof process.getuid !== "function") return;
+  await run(["run", "--rm", "--entrypoint", "chown", "--label", `com.porisrom.shell-harness=${id}`, "-v", `${root}:/fixture`, "node:24-bookworm-slim", "-R", `${process.getuid()}:${process.getgid()}`, "/fixture"]);
+}
 const fixtureText = String.raw`#!/usr/bin/env bash
 set -Eeuo pipefail
 mkdir -p /work/fakebin /work/project /run/porisrom /opt/porisrom/backups
@@ -90,6 +98,7 @@ bash -x /src/deploy/backup/porisrom-backup.sh --request /run/porisrom/backup-cap
 
 async function execute(name, env = {}) {
   const result = await run(["run", "--rm", "--entrypoint", "bash", "--label", `com.porisrom.shell-harness=${id}`, "-e", `CASE_NAME=${name}`, ...Object.entries(env).flatMap(([key, value]) => ["-e", `${key}=${value}`]), "-v", `${repo}:/src:ro`, "-v", `${root}:/work`, "-v", `${join(root, "backups")}:/opt/porisrom/backups`, "node:24-bookworm-slim", "/work/fixture.sh"]).then(() => ({ code: 0 })).catch(error => ({ code: error.code ?? 1, stderr: `${error.stdout ?? ""}${error.stderr ?? ""}` }));
+  await restoreFixtureOwnership(); // container has exited (--rm) before any host-side read
   return result;
 }
 
@@ -121,11 +130,8 @@ try {
 } finally {
   const { stdout } = await run(["ps", "--all", "--filter", `label=com.porisrom.shell-harness=${id}`, "--format", "{{.ID}}"]).catch(() => ({ stdout: "unknown" }));
   if (stdout.trim()) throw Error("Refusing cleanup: harness container ownership is uncertain");
-  // On Linux the labelled container writes root-owned files into the bind-mounted fixture; hand them back to this user
-  // (inside a labelled, auto-removed container confined to the fixture directory) so the temporary tree can be removed.
-  if (typeof process.getuid === "function") {
-    await run(["run", "--rm", "--entrypoint", "chown", "--label", `com.porisrom.shell-harness=${id}`, "-v", `${root}:/fixture`, "node:24-bookworm-slim", "-R", `${process.getuid()}:${process.getgid()}`, "/fixture"]).catch(() => undefined);
-  }
+  // Ownership is handed back after every container run; repeat it so cleanup also works after a failure part-way through.
+  await restoreFixtureOwnership().catch(() => undefined);
   await rm(root, { recursive: true, force: false }); cleaned = true;
   console.log(JSON.stringify({ cleanup: cleaned ? "container-auto-removed; temporary-fixture-removed" : "preserved", harness: id }));
 }
