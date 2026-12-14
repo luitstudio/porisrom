@@ -27,7 +27,7 @@ while (($#)); do
   esac
 done
 
-resolve_args=()
+resolve_args=(); host_args=(); root_status='200'; root_location=''
 case "$mode" in
   local|edge|public)
     case "$env_name" in
@@ -35,7 +35,10 @@ case "$mode" in
       staging) fe=staging.porisrom.com; be=api-staging.porisrom.com; ad=admin-staging.porisrom.com; lfe=3300; lbe=4400; lad=3301;;
       *) echo 'usage error: --env must be staging or production' >&2; exit 2;;
     esac
+    if [[ $env_name == production ]]; then root_status='307'; root_location="https://$fe/dashboard"; fi
     if [[ $mode == local ]]; then
+      # The frontend rejects (421) any Host outside its site allowlist, so loopback page requests carry the real host.
+      host_args=(-H "Host: $fe")
       frontend_url="http://127.0.0.1:$lfe"; backend_url="http://127.0.0.1:$lbe"; admin_url="http://127.0.0.1:$lad"
     else
       frontend_url="https://$fe"; backend_url="https://$be"; admin_url="https://$ad"
@@ -52,15 +55,17 @@ pass() { checks=$((checks + 1)); echo "PASS $1"; }
 fail() { checks=$((checks + 1)); failures=$((failures + 1)); echo "FAIL $1: $2"; }
 
 # fetch URL -> sets status (HTTP code, 000 on transport failure); headers in $tmp/h, body in $tmp/b
-fetch() {
-  status=$(curl --silent --show-error --max-time 20 --connect-timeout 5 --proto '=http,https' "${resolve_args[@]}" \
-    --dump-header "$tmp/h" --output "$tmp/b" --write-out '%{http_code}' -- "$1" 2>"$tmp/e") || status=000
+fetch() { # url [extra curl args...]
+  local url=$1; shift
+  status=$(curl --silent --show-error --max-time 20 --connect-timeout 5 --proto '=http,https' "${resolve_args[@]}" "$@" \
+    --dump-header "$tmp/h" --output "$tmp/b" --write-out '%{http_code}' -- "$url" 2>"$tmp/e") || status=000
 }
 header() { grep -i -m1 "^$1:" "$tmp/h" | cut -d: -f2- | tr -d '\r' | sed 's/^ *//'; }
 
-expect_status() { # name url accepted-regex
-  fetch "$2"
-  if [[ $status =~ $3 ]]; then pass "$1 (HTTP $status)"; else fail "$1" "HTTP $status from $2"; fi
+expect_status() { # name url accepted-regex [extra curl args...]
+  local name=$1 url=$2 accepted=$3; shift 3
+  fetch "$url" "$@"
+  if [[ $status =~ $accepted ]]; then pass "$name (HTTP $status)"; else fail "$name" "HTTP $status from $url"; fi
 }
 
 security_headers() { # name  (uses headers of the last fetch)
@@ -82,10 +87,16 @@ fetch "$backend_url/health/ready"
 if [[ $status == 200 && $(tr -d ' \n\r' < "$tmp/b") == *'"status":"ready"'* ]]; then pass 'backend readiness /health/ready (database reachable)'; else fail 'backend readiness /health/ready' "HTTP $status or body is not {status: ready}"; fi
 security_headers backend
 
-# Marketplace
-expect_status 'marketplace sign-in page' "$frontend_url/auth/login" '^200$'
+# Marketplace. The dedicated health route is host-independent and must answer exactly 200 with {"status":"ok"}
+# (redirects, 421 and 5xx all fail). The page checks then prove the host allowlist and canonical redirect behaviour.
+fetch "$frontend_url/api/health"
+if [[ $status == 200 && $(tr -d ' \n\r' < "$tmp/b") == *'"status":"ok"'* ]]; then pass 'marketplace liveness /api/health'; else fail 'marketplace liveness /api/health' "HTTP $status or body is not {status: ok}"; fi
+expect_status 'marketplace sign-in page' "$frontend_url/auth/login" '^200$' "${host_args[@]}"
 security_headers marketplace
-expect_status 'marketplace home' "$frontend_url/" '^(2|3)[0-9][0-9]$'
+fetch "$frontend_url/" "${host_args[@]}"
+if [[ $status == "$root_status" ]]; then
+  if [[ -z $root_location || $(header location) == "$root_location" ]]; then pass "marketplace home (HTTP $status)"; else fail 'marketplace home' "unexpected redirect target '$(header location)'"; fi
+else fail 'marketplace home' "HTTP $status, expected exactly $root_status"; fi
 
 # Admin
 expect_status 'admin sign-in page' "$admin_url/login" '^200$'

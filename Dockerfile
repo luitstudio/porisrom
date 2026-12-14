@@ -91,7 +91,8 @@ WORKDIR /app/apps/frontend
 ENV HOSTNAME=0.0.0.0 PORT=3000
 USER node
 EXPOSE 3000
-HEALTHCHECK --interval=30s --timeout=5s CMD node -e "fetch('http://127.0.0.1:3000/auth/login').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+# Exactly HTTP 200 with {"status":"ok"} from the dependency-free liveness route. /auth/login is not usable: the proxy answers 421 for a loopback Host.
+HEALTHCHECK --interval=30s --timeout=5s CMD node -e "fetch('http://127.0.0.1:3000/api/health',{redirect:'manual'}).then(async r=>process.exit(r.status===200&&(await r.json()).status==='ok'?0:1)).catch(()=>process.exit(1))"
 CMD ["node", "server.js"]
 
 FROM dependencies AS admin-build

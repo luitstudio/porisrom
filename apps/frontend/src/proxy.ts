@@ -3,7 +3,7 @@ import { NextResponse, type NextRequest, type NextFetchEvent } from "next/server
 
 import { authConfig } from "@/auth.config";
 import { backendFetch } from "@/lib/backend-api";
-import { APP_ORIGIN, PUBLIC_ORIGIN, isAppRoute } from "@/lib/site-domains";
+import { ALLOWED_HOSTS, APEX_HOST, APP_HOST, APP_ORIGIN, PUBLIC_HOST, PUBLIC_ORIGIN, SINGLE_HOST, isAppRoute } from "@/lib/site-domains";
 
 const { auth } = NextAuth(authConfig);
 
@@ -42,7 +42,7 @@ const authenticatedProxy = auth(async (req) => {
   if (isAuthPage) {
     try { await backendFetch("/auth/me", { accessToken: session.accessToken }); }
     catch { return NextResponse.next(); }
-    if (role === "admin" && nextUrl.hostname === "app.porisrom.com") return NextResponse.redirect(PUBLIC_ORIGIN);
+    if (role === "admin" && nextUrl.hostname === APP_HOST) return NextResponse.redirect(PUBLIC_ORIGIN);
     const target = isOnboarded ? dashboardPathFor(role) : "/onboarding";
     return NextResponse.redirect(new URL(target, nextUrl));
   }
@@ -59,7 +59,7 @@ const authenticatedProxy = auth(async (req) => {
       return NextResponse.next();
     }
     if (authoritative.role === "admin") {
-      return NextResponse.redirect(nextUrl.hostname === "app.porisrom.com" ? PUBLIC_ORIGIN : new URL("/", nextUrl));
+      return NextResponse.redirect(nextUrl.hostname === APP_HOST ? PUBLIC_ORIGIN : new URL("/", nextUrl));
     }
     if (!authoritative.isOnboarded) {
       return NextResponse.redirect(new URL("/onboarding", nextUrl));
@@ -85,7 +85,7 @@ export default async function proxy(request: NextRequest, event: NextFetchEvent)
   const hostname = rawHost.toLowerCase();
 
   if (process.env.NODE_ENV === "production" &&
-      !["porisrom.com", "www.porisrom.com", "app.porisrom.com"].includes(hostname)) {
+      !ALLOWED_HOSTS.includes(hostname)) {
     return new NextResponse("Unrecognized host", { status: 421 });
   }
 
@@ -96,17 +96,17 @@ export default async function proxy(request: NextRequest, event: NextFetchEvent)
     request.nextUrl.protocol = "https:";
   }
 
-  if (hostname === "porisrom.com" || (hostname === "www.porisrom.com" && isAppRoute(pathname))) {
+  if ((APEX_HOST !== null && hostname === APEX_HOST) || (!SINGLE_HOST && hostname === PUBLIC_HOST && isAppRoute(pathname))) {
     if (!["GET", "HEAD"].includes(request.method)) return new NextResponse("Wrong host", { status: 421 });
     // OAuth callback parameters must never be forwarded to another host.
     if (pathname === "/api/auth" || pathname.startsWith("/api/auth/")) return new NextResponse("Wrong host", { status: 421 });
-    const origin = hostname === "porisrom.com" ? PUBLIC_ORIGIN : APP_ORIGIN;
+    const origin = hostname === APEX_HOST ? PUBLIC_ORIGIN : APP_ORIGIN;
     const destination = new URL(origin);
     destination.pathname = pathname;
     destination.search = search;
     return NextResponse.redirect(destination, 302);
   }
-  if (hostname === "app.porisrom.com" && pathname === "/") {
+  if (!SINGLE_HOST && hostname === APP_HOST && pathname === "/") {
     return NextResponse.redirect(new URL("/dashboard", APP_ORIGIN));
   }
   // Auth.js types this wrapper as a route handler although its runtime also
@@ -138,5 +138,6 @@ export default async function proxy(request: NextRequest, event: NextFetchEvent)
 }
 
 export const config = {
-  matcher: ["/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)"],
+  // `api/health$` (exact) is the container liveness probe; it carries no Host, session or redirect logic.
+  matcher: ["/((?!_next/static|_next/image|favicon.ico|api/health$|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)"],
 };

@@ -201,11 +201,12 @@ const runSmoke = (base) => new Promise((resolve) => {
 });
 
 test("smoke test passes on a healthy deployment and fails on every kind of regression", { skip: !hasBash }, async () => {
-  const healthy = (req, res) => {
+  function healthy(req, res) {
     const headers = { ...goodHeaders };
     if (req.url === "/health/ready") { res.writeHead(200, { ...headers, "content-type": "application/json" }); return res.end('{"status":"ready"}'); }
+    if (req.url === "/api/health") { res.writeHead(200, { ...headers, "content-type": "application/json" }); return res.end('{"status":"ok"}'); }
     res.writeHead(200, headers); res.end("ok");
-  };
+  }
   await withMockServer(healthy, async (base) => {
     // spawnSync blocks the event loop, so run it in a child process that the mock server can answer.
     const { spawn } = await import("node:child_process");
@@ -217,6 +218,9 @@ test("smoke test passes on a healthy deployment and fails on every kind of regre
     "not ready": (req, res) => { res.writeHead(req.url === "/health/ready" ? 503 : 200, goodHeaders); res.end('{"status":"not_ready"}'); },
     "missing nosniff": (req, res) => { const h = { ...goodHeaders }; delete h["x-content-type-options"]; res.writeHead(200, h); res.end('{"status":"ready"}'); },
     "x-powered-by leaked": (req, res) => { res.writeHead(200, { ...goodHeaders, "x-powered-by": "Express" }); res.end('{"status":"ready"}'); },
+    "frontend health redirects": (req, res) => { if (req.url === "/api/health") { res.writeHead(307, { ...goodHeaders, location: "/dashboard" }); return res.end(); } healthy(req, res); },
+    "frontend health 421": (req, res) => { if (req.url === "/api/health") { res.writeHead(421, goodHeaders); return res.end(); } healthy(req, res); },
+    "frontend health wrong body": (req, res) => { if (req.url === "/api/health") { res.writeHead(200, goodHeaders); return res.end('{"status":"degraded"}'); } healthy(req, res); },
     "admin down": (req, res) => { res.writeHead(req.url === "/login" ? 500 : 200, goodHeaders); res.end('{"status":"ready"}'); },
   };
   const { spawn } = await import("node:child_process");

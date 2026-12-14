@@ -41,6 +41,9 @@ services:
     cpus: 0.25
   frontend:
     restart: "no"
+    environment:
+      # Selects the fixed staging hostname set (src/lib/site-domains.ts); never derived from a request header.
+      PORISROM_SITE_ENV: staging
     ports: !override ["127.0.0.1:3300:3000"]
     mem_limit: 384m
     cpus: 0.5
