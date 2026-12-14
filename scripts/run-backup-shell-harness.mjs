@@ -121,6 +121,11 @@ try {
 } finally {
   const { stdout } = await run(["ps", "--all", "--filter", `label=com.porisrom.shell-harness=${id}`, "--format", "{{.ID}}"]).catch(() => ({ stdout: "unknown" }));
   if (stdout.trim()) throw Error("Refusing cleanup: harness container ownership is uncertain");
+  // On Linux the labelled container writes root-owned files into the bind-mounted fixture; hand them back to this user
+  // (inside a labelled, auto-removed container confined to the fixture directory) so the temporary tree can be removed.
+  if (typeof process.getuid === "function") {
+    await run(["run", "--rm", "--entrypoint", "chown", "--label", `com.porisrom.shell-harness=${id}`, "-v", `${root}:/fixture`, "node:24-bookworm-slim", "-R", `${process.getuid()}:${process.getgid()}`, "/fixture"]).catch(() => undefined);
+  }
   await rm(root, { recursive: true, force: false }); cleaned = true;
   console.log(JSON.stringify({ cleanup: cleaned ? "container-auto-removed; temporary-fixture-removed" : "preserved", harness: id }));
 }
