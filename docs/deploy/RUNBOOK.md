@@ -8,11 +8,11 @@ Companion documents: `SSH-DEPLOY-ACCESS.md` (server and GitHub settings), `STAGI
 |---|---|---|---|
 | `deploy.yml` workflow | yes | actionlint, policy checks (incl. negative cases), invariant tests | everything that needs GitHub: environments, approvals, artifact download by run id, the publishing and staging-run checks against the API |
 | Request grammar, manifest/staging/sign-off gates, promotion, evidence | yes | unit tests (JS and bash parsers agree; injection rejected; exact-digest promotion; every sign-off check) | the GitHub-side calls themselves |
-| Server entrypoint | yes | `bash -n`, ShellCheck clean, sourced unit tests, real `tar` archive attacks, origin/recovery/promotion helpers, for parser, bundle allowlist, image env, migration classification, isolation check, no-delete/no-eval assertions | Docker, Compose, locks, disk/RAM gates, pull by digest, migrations, rollback, staging start/stop, history |
+| Server entrypoint | yes | fixed `HOME`/`DOCKER_CONFIG`/`PATH`/locale and removal of caller `DOCKER_*`/`COMPOSE_*`/`GH_*`/proxy variables, token handling (never argv, logs or traces; redacted gh errors; strict token file), registry-credential check, `bash -n`, ShellCheck clean, sourced unit tests, real `tar` archive attacks, origin/recovery/promotion helpers, for parser, bundle allowlist, image env, migration classification, isolation check, no-delete/no-eval assertions | Docker, Compose, locks, disk/RAM gates, pull by digest, migrations, rollback, staging start/stop, history |
 | Smoke test | yes | against a mock server (pass and four failure classes) | against real services and Caddy |
 | Staging override | yes | `docker compose config` with placeholders: project, volumes, ports, limits | a real staging start |
 | Caddy | proposal only | syntax validation attempted but the downloaded binary was not allowed to run in this session | all |
-| SSH restriction, sudoers, keys | specified only | | all |
+| SSH restriction, sudoers, keys (dedicated `porisrom-ci-staging` / `porisrom-ci-production` users, root-owned `restrict` forced-command keys, per-user sudoers) | specified; `bootstrap-ci-access.sh` and `verify-ci-ssh.sh` written | `bash -n`, ShellCheck, key validation, fail-closed rollback and key-deletion gating tests | everything that needs the VPS: users, sshd acceptance, sudoers (`sudo`/`visudo` flavour on Ubuntu 26.04), authentication tests |
 
 ## Architecture
 
@@ -63,6 +63,152 @@ On the VPS: `/var/lib/porisrom/deployments/<env>/history.jsonl` (append-only, no
 5. Publish production images (separate manifest), obtain a verified recovery point, dispatch production with `staging_run_id`, and `allow_migrations` only if migrations are pending and reviewed.
 6. Enable the backup timers per `deploy/backup/FIRST-DAILY-COMMISSIONING.md`. Recovery evidence is only accepted from sets created **after** the adoption record, so a first post-adoption backup (and restore rehearsal) must exist before the first migrating deployment.
 
+## Reviewed hashes (server scripts)
+
+SHA-256 of the LF files in `deploy/server/` at the commit that carries this table. The workflow's `identify` step compares the first two with the installed files; `bootstrap-ci-access.sh install-entrypoint` verifies them before installing. A test fails when this table and the files drift apart.
+
+| File | SHA-256 |
+|---|---|
+| `porisrom-deploy-entrypoint` | `27caf7fcf0ae4ffb7a79ec5e3704767111fa1d589b793d0bce4f0f04d105612a` |
+| `porisrom-smoke.sh` | `9e5ad6b72888d647f433488cae3c1c304859fab6338d9bbc891a77d966bf066c` |
+| `bootstrap-ci-access.sh` | `acc6cd40861ad479ca968d06fe30d61c5f8c6200c2c22e5940bc84103df3356c` |
+| `verify-ci-ssh.sh` | `38482271e54ca7b817866accc16f07a4acfe0cc2e3ae8c4156898395d5bd80bf` |
+
+(Before the Phase 5.3 hardening the entrypoint hash was `02eb5278388f14445980e10252459f311de0917aaafe2b2c5e692b81b29c1719`; the smoke script is unchanged.)
+
+## First staging deployment (bootstrap dependency)
+
+**Why it needs a manual step.** The entrypoint refuses every request for an environment until `adopt-record` has recorded its PostgreSQL volume and cluster identity, and `adopt-record` needs an already running `porisrom-<env>` PostgreSQL with applied migrations. Production additionally requires a successful *staging* deployment of the same commit recorded in `/var/lib/porisrom/deployments/staging/history.jsonl` on this same server, and only the workflow writes that record. So staging is brought up by hand **up to a migrated, role-provisioned database**, adopted, and then deployed by the workflow like any other release. Everything is run by the same functions the entrypoint uses, with the same pinned Compose invocation (`compose_for`), so staging stays on project `porisrom-staging` and the volume `porisrom-staging_production_postgres_18` and never touches the production project, volume, containers, ports or environment file.
+
+Prerequisites: the bootstrap in `SSH-DEPLOY-ACCESS.md` (steps 0 to 11) is complete; staging DNS, the staging Google OAuth client, the staging Cloudinary namespace and TLS/signing material exist (see the follow-ups below); staging images and the manifest were published for this commit with `environment=staging` (record the publishing run id `RUN` and the printed manifest SHA-256 `MANIFEST_SHA`); the host has at least 4 GiB `MemAvailable` once staging runs. Every script below is `bash -euo pipefail`: the first failed check ends it, nothing continues past it.
+
+**1. Build the bundle from that publishing run (WS, clean checkout of exactly the commit).**
+
+```bash
+bash -euo pipefail <<'EOS'
+SHA=<40-hex commit>; RUN=<publishing run id>; MANIFEST_SHA=<manifest sha256 printed by that run>
+cd "$(git rev-parse --show-toplevel)"
+[ "$(git rev-parse HEAD)" = "$SHA" ] || { echo "check out exactly $SHA"; exit 1; }
+git diff --quiet HEAD || { echo "working tree is not clean"; exit 1; }
+WORK=$(mktemp -d); echo "work dir: $WORK"
+gh run download "$RUN" --repo luitstudio/porisrom -n "release-manifest-$SHA-staging" -D "$WORK/manifest"
+[ "$(sha256sum "$WORK/manifest/release-manifest.json" | cut -d' ' -f1)" = "$MANIFEST_SHA" ] || { echo "manifest SHA-256 differs from the publishing run"; exit 1; }
+node scripts/ci/deploy-cli.mjs bundle --manifest "$WORK/manifest/release-manifest.json" --out "$WORK/bundle-files"
+(cd "$WORK/bundle-files" && tar --sort=name --owner=0 --group=0 --numeric-owner --mtime='2000-01-01 00:00Z' -cf ../bundle.tar \
+  release-manifest.json release.images.env release.meta compose.production.yml compose.production.images.yml compose.vps-staging.yml migration-role-shell-bootstrap.sql)
+git show "$SHA:deploy/backup-admission-role-provision.sql" > "$WORK/backup-admission-role-provision.sql"
+sha256sum "$WORK/bundle.tar" "$WORK/backup-admission-role-provision.sql"
+EOS
+# scp "$WORK"/bundle.tar "$WORK"/backup-admission-role-provision.sql deploy@"$VPS":/home/deploy/
+```
+
+**2. Create `/etc/porisrom/staging.env` (VPS).** Start from `deploy/staging.env.example` and add every key `check_isolation` compares (the same names as `deploy/production.env.example`, including the worker identities, TLS and signing file paths and `PORISROM_BACKUP_CANDIDATE_ROOT=/opt/porisrom/staging-backups/candidates`). Generate fresh values for all of them: no credential, identity, database name, channel prefix, OAuth client, Cloudinary namespace, TLS or signing file may equal production's. `BACKEND_URL` and `NEXT_PUBLIC_BACKEND_URL` must be `https://api-staging.porisrom.com`. Never paste values into a shell line.
+
+```bash
+sudo bash -euo pipefail <<'EOS'
+[ ! -e /etc/porisrom/staging.env ] || { echo "/etc/porisrom/staging.env already exists: review it, do not overwrite"; exit 1; }
+install -d -o root -g 1000 -m 0750 /opt/porisrom/staging-backups /opt/porisrom/staging-backups/candidates
+install -o root -g root -m 0600 /dev/null /etc/porisrom/staging.env
+EOS
+sudoedit /etc/porisrom/staging.env                                      # fill every value; nothing goes through your shell history
+sudo bash -euo pipefail <<'EOS'
+source /usr/local/sbin/porisrom-deploy-entrypoint        # defines functions only; main runs only when executed
+[ "$(stat -c '%U %a' /etc/porisrom/staging.env)" = "root 600" ]
+check_isolation /etc/porisrom/production.env /etc/porisrom/staging.env   # prints only the NAMES of shared or missing keys; must print nothing
+EOS
+```
+
+**3. Verify and extract the release with the entrypoint's own validators (VPS).**
+
+```bash
+sudo env SHA=<40-hex commit> MANIFEST_SHA=<manifest sha256> BUNDLE_SHA=<bundle.tar sha256 from step 1> BUNDLE=/home/deploy/bundle.tar bash -euo pipefail <<'EOS'
+source /usr/local/sbin/porisrom-deploy-entrypoint
+setup_context staging
+[ ! -e "$STATE/identity" ]                                              # nothing adopted yet
+[ ! -e "$STATE/initialized" ]
+[ "$(sha256sum "$BUNDLE" | cut -d' ' -f1)" = "$BUNDLE_SHA" ]
+[ "$(stat -c %s "$BUNDLE")" -le "$MAX_BUNDLE_BYTES" ]
+tar -tvf "$BUNDLE" | validate_bundle_listing
+REL="$RELEASES/$(date -u +%Y%m%dT%H%M%SZ)-${SHA:0:12}"
+install -d -m 0750 "$REL"
+tar -xf "$BUNDLE" --no-same-owner --no-same-permissions --no-overwrite-dir -C "$REL"
+chmod 0640 "$REL"/*; chown -R root:root "$REL"
+[ "$(sha256sum "$REL/release-manifest.json" | cut -d' ' -f1)" = "$MANIFEST_SHA" ]
+validate_images_env "$REL/release.images.env"
+grep -q "\"sha\": \"$SHA\"" "$REL/release-manifest.json"
+grep -q '"environment": "staging"' "$REL/release-manifest.json"
+grep -q '"status": "complete"' "$REL/release-manifest.json"
+[ "$(meta_value "$REL/release.meta" source_sha)" = "$SHA" ]
+[ "$(meta_value "$REL/release.meta" environment)" = staging ]
+problems=$(build_config_problems staging "$REL" "$ENV_FILE"); [ -z "$problems" ] || { printf '%s\n' "$problems"; exit 1; }
+require_registry_credential
+WORK=$(mktemp -d); verify_attestations "$REL" "$SHA"                    # all seven images and the bundle files, as in a deployment
+for var in $IMAGE_VARS_REAL; do
+  ref=$(env_value "$REL/release.images.env" "$var"); docker pull --quiet "$ref" >/dev/null
+  [ "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$ref")" = "$SHA" ]
+done
+install -o root -g root -m 0600 /home/deploy/backup-admission-role-provision.sql /root/porisrom-bootstrap/backup-admission-role-provision.sql
+printf 'REL=%s\n' "$REL" > /root/porisrom-bootstrap/staging-release.env
+echo "verified release directory: $REL"
+EOS
+```
+
+Compare the SHA-256 of `/root/porisrom-bootstrap/backup-admission-role-provision.sql` with the value printed in step 1 (it is not part of the attested bundle). Record production's state so isolation can be proven afterwards:
+
+```bash
+sudo bash -euo pipefail <<'EOS'
+docker ps -q --filter label=com.docker.compose.project=porisrom-production | sort > /root/porisrom-bootstrap/production-containers.before
+docker volume inspect --format '{{.CreatedAt}}' porisrom-production_production_postgres_18 > /root/porisrom-bootstrap/production-volume.before
+[ -z "$(docker volume ls -q --filter name=porisrom-staging)" ]          # no staging volume exists yet
+[ -z "$(docker ps -a -q --filter label=com.docker.compose.project=porisrom-staging)" ]
+for p in 4400 3300 3301; do ! ss -Hltn "sport = :$p" | grep -q . || { echo "port $p in use"; exit 1; }; done
+EOS
+```
+
+**4. Start PostgreSQL only, then schema, roles and taxonomy (VPS).** Follows `deploy/PRODUCTION-DEPLOYMENT.md` steps 5 and 6 with the staging invocation; migrations are forward-only and nothing is reset.
+
+```bash
+sudo bash -euo pipefail <<'EOS'
+source /usr/local/sbin/porisrom-deploy-entrypoint; source /root/porisrom-bootstrap/staging-release.env
+setup_context staging; compose_for "$REL"                              # COMPOSE = the exact pinned invocation the entrypoint uses
+"${COMPOSE[@]}" up -d --wait --wait-timeout 120 postgres
+[ "$(docker volume inspect --format '{{index .Labels "com.docker.compose.project"}}' "$PG_VOLUME")" = porisrom-staging ]
+"${COMPOSE[@]}" exec -T postgres sh -lc 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < "$REL/migration-role-shell-bootstrap.sql"
+"${COMPOSE[@]}" --profile migration run --rm -T migrate migrate deploy
+"${COMPOSE[@]}" exec -T postgres sh -lc 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < /root/porisrom-bootstrap/backup-admission-role-provision.sql
+"${COMPOSE[@]}" --profile migration run --rm -T --env SEED_LAUNCH_DATA=false --entrypoint node migrate dist/seed.js
+"${COMPOSE[@]}" exec -T postgres sh -lc 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT (SELECT COUNT(*) FROM \"Category\"), (SELECT COUNT(*) FROM \"Skill\")"'   # expect 9|12
+EOS
+```
+
+Then, interactively and **without putting passwords on a command line**, set the four runtime role passwords in a `sudo docker compose … exec -it postgres sh -lc 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'` session (`\password porisrom_backend_runtime`, `porisrom_admission_runtime`, `porisrom_dispatcher_runtime`, `porisrom_finalizer_runtime`) and put the same values into the matching URLs in `/etc/porisrom/staging.env`; register the **staging** verifier workload identity and its signing key as described in `PRODUCTION-DEPLOYMENT.md` step 5 (staging-only certificate and key; `check_isolation` already refuses shared ones). Do this before the first workflow deployment, which starts the verifier.
+
+**5. Adopt staging (VPS, interactive, local only).**
+
+```bash
+sudo /usr/local/sbin/porisrom-deploy-entrypoint staging adopt-record    # needs a terminal; type the staging database name to confirm
+sudo cat /var/lib/porisrom/deployments/staging/identity                 # project, volume, creation time, system identifier, database name (no secrets)
+```
+
+It refuses unless project `porisrom-staging` owns `porisrom-staging_production_postgres_18`, exactly one staging postgres container mounts it, and `_prisma_migrations` holds at least one row. From now on every request verifies that volume and cluster before PostgreSQL is started.
+
+**6. Prove isolation, free memory, then let the workflow take over (VPS).**
+
+```bash
+sudo bash -euo pipefail <<'EOS'
+source /usr/local/sbin/porisrom-deploy-entrypoint; source /root/porisrom-bootstrap/staging-release.env
+[ "$(docker ps -q --filter label=com.docker.compose.project=porisrom-production | sort)" = "$(cat /root/porisrom-bootstrap/production-containers.before)" ]
+[ "$(docker volume inspect --format '{{.CreatedAt}}' porisrom-production_production_postgres_18)" = "$(cat /root/porisrom-bootstrap/production-volume.before)" ]
+docker volume ls --format '{{.Name}}' | grep '^porisrom-staging_'       # only staging volumes
+setup_context staging; compose_for "$REL"; "${COMPOSE[@]}" stop postgres  # stop (never down): data and identity stay; frees memory for the 4 GiB gate
+EOS
+printf 'v1 identify\n' | sudo /usr/local/sbin/porisrom-deploy-entrypoint staging    # initialized=yes
+```
+
+Finally dispatch **Deploy** (`environment=staging`, `action=deploy`, `allow_migrations` off) for the same commit from `feature/porisrom-v4`. The release order check passes (no earlier deployment), the schema is already up to date, the workflow starts all services, verifies image identity and smoke tests, and records the `succeeded` history entry that production requires. Then run the manual verification, **Staging sign-off**, publish production (promotion of the staging digests), adopt production (`porisrom-deploy-entrypoint production adopt-record`, section above) and deploy production from `main` or a `release/*` branch.
+
+**If a step fails before `adopt-record`:** nothing is recorded and no request can reach the entrypoint for staging. Fix the cause and repeat; removing staging containers or the staging volume is a manual, separately approved act (no script here deletes data) and must name `porisrom-staging_*` resources only. Never remove or recreate a volume after adoption: the entrypoint refuses to start against a recreated volume.
+
 ## Staging procedure
 
 Dispatch `action=staging-start` (checks resources, ports, isolation, then starts and smoke-tests the current staging release); deploy a release with `action=deploy, environment=staging`; verify; `action=staging-stop`. Stop keeps all staging data. To delete staging data, an operator does it by hand on the server; no workflow or script can.
@@ -86,7 +232,7 @@ Dispatch `action=staging-start` (checks resources, ports, isolation, then starts
 
 ## Remaining blockers and follow-ups
 
-1. SSH key, sudoers, entrypoint installation, GitHub environments and secrets, pinned host key (all unapplied).
+1. Dedicated CI users, restricted keys, sudoers, entrypoint installation, GitHub environment secrets/variables and the pinned host key (all unapplied; follow `SSH-DEPLOY-ACCESS.md`). The first staging deployment needs the manual bring-up above.
 2. GHCR first publish (activation strategy, `ghcr-publish` protection), then the VPS registry credential.
 3. Read-only VPS inspection: existing project name and volumes, port 3100, Caddy configuration, who owns what under `/opt/porisrom`, and the pending reboot.
 4. Trusted proxy: the application setting exists (`TRUSTED_PROXY`, disabled); verify the hop topology on staging and enable an exact peer before production traffic.

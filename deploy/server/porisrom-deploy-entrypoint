@@ -3,12 +3,13 @@
 # at /usr/local/sbin/porisrom-deploy-entrypoint (root:root 0755). See docs/deploy/SSH-DEPLOY-ACCESS.md.
 #
 # Remote use (the only form the SSH key can reach):
-#   sudo -n /usr/local/sbin/porisrom-deploy-entrypoint <staging|production>
-# from the forced command of a dedicated SSH key (the environment is fixed by that key, never by the caller).
+#   /usr/bin/env -i /usr/bin/sudo -n /usr/local/sbin/porisrom-deploy-entrypoint <staging|production>
+# from the forced command of a dedicated SSH key of the dedicated Linux user porisrom-ci-<environment> (the environment
+# is fixed by that key and by that user's sudoers rule, never by the caller).
 # stdin = ONE request line (strict grammar, validated here) followed, for `deploy`, by a tar bundle.
 # Nothing the caller sends is ever evaluated as shell text, used as a path, or passed to Docker unvalidated.
 #
-# Local operator use (NOT in sudoers for the deploy user, so unreachable over SSH):
+# Local operator use (NOT in the CI users' sudoers rules, so unreachable over SSH):
 #   <entrypoint> <env> adopt-record     one-time, interactive verification and recording of the existing stack
 #
 # Mutating requests run in a DETACHED worker (`<env> --worker <base>`): an SSH disconnect or a runner crash cannot
@@ -16,11 +17,22 @@
 # until an operator reviews it. A failed migration or an unprovable state leaves BLOCKED.
 #
 # Never: reverses a migration, deletes a volume, prints an environment file, lets Compose create an empty database
-# for an environment that has a recorded identity, or puts the deploy user in the docker group.
+# for an environment that has a recorded identity, or puts any account in the docker group.
 set -Eeuo pipefail
+# Never trace or echo: the attestation token and registry credential pass through this process. SHELLOPTS/BASHOPTS or
+# PS4 supplied by a caller cannot re-enable tracing after this point; xtrace is also switched off around the token below.
+set +o xtrace +o verbose
 umask 027
+# Deterministic, caller-independent environment. The only credential locations this script uses are root's own (the
+# registry login for `docker pull` and `gh attestation verify oci://`), so HOME and DOCKER_CONFIG are fixed rather than
+# inherited from sudo, a forced command or an SSH client. Everything that could redirect Docker, Compose or gh is removed.
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
-unset BASH_ENV ENV CDPATH IFS
+export HOME=/root DOCKER_CONFIG=/root/.docker LC_ALL=C LANG=C
+unset BASH_ENV ENV CDPATH IFS PS4 BASH_XTRACEFD LANGUAGE LC_COLLATE LC_CTYPE LC_MESSAGES LC_NUMERIC LC_TIME LC_MONETARY \
+  DOCKER_HOST DOCKER_CONTEXT DOCKER_CERT_PATH DOCKER_TLS_VERIFY DOCKER_API_VERSION DOCKER_CONTENT_TRUST DOCKER_BUILDKIT \
+  GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GH_HOST GH_REPO GH_CONFIG_DIR GH_DEBUG GH_PATH XDG_CONFIG_HOME \
+  HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy SSL_CERT_FILE SSL_CERT_DIR
+for _v in "${!COMPOSE_@}" "${!DOCKER_@}" "${!LC_@}"; do [[ $_v == LC_ALL || $_v == DOCKER_CONFIG ]] || unset "$_v"; done; unset _v
 
 readonly NAMESPACE='ghcr.io/luitstudio/porisrom-'
 readonly STATE_ROOT=/var/lib/porisrom/deployments
@@ -44,6 +56,9 @@ readonly ATTEST_MODE_FILE=$ENV_DIR/attestation.mode   # root-owned; staging only
 readonly ATTEST_OIDC_ISSUER='https://token.actions.githubusercontent.com'
 readonly ATTEST_PREDICATE_TYPE='https://slsa.dev/provenance/v1'
 readonly ATTEST_TOKEN_FILE=$ENV_DIR/attestation.gh-token # optional read-only token for the attestation API (root, 0600)
+readonly SECRET_FILE_OWNER=root                          # owner every credential file must have
+readonly SECRET_FILE_MODE=600                            # and its exact mode (tests substitute the runner's values where chmod is not honoured)
+readonly DOCKER_CREDENTIAL_FILE=$DOCKER_CONFIG/config.json
 
 log() { printf '[porisrom-deploy] %s\n' "$*" || true; }
 die() { printf '[porisrom-deploy] ERROR: %s\n' "$*" >&2 || true; exit "${2:-1}"; }
@@ -234,19 +249,44 @@ attestation_mode() {
 # `gh attestation verify` resolves the oci:// reference to its digest and matches attestations by that subject digest;
 # the JSON result is additionally required to mention that digest and the source commit (defence in depth).
 # Replay/downgrade: see enforce_release_order.
+# read_attest_token: prints the optional attestation API token (never logs it) or nothing when the file does not exist.
+# The file keeps its contract path ($ENV_DIR/attestation.gh-token). When it exists it must be a regular, non-symlink file
+# owned by $SECRET_FILE_OWNER with mode 600 and hold exactly one token-shaped line; anything else is an error (return 1),
+# so a mis-provisioned credential fails closed instead of silently falling back to unauthenticated lookups.
+read_attest_token() {
+  local f=$ATTEST_TOKEN_FILE tok
+  [[ -e $f || -L $f ]] || return 0
+  [[ -f $f && ! -L $f && $(stat -c '%U %a' "$f") == "$SECRET_FILE_OWNER $SECRET_FILE_MODE" ]] || return 1
+  { set +o xtrace; } 2>/dev/null
+  tok=$(<"$f") || return 1
+  [[ $tok =~ ^[A-Za-z0-9_]{20,255}$ ]] || return 1
+  printf '%s' "$tok"
+}
+
+# redact_secret <secret> (stdin -> stdout): removes the literal secret and any GitHub token shape from text before it is logged.
+redact_secret() {
+  local text
+  text=$(cat)
+  [[ -z $1 ]] || text=${text//"$1"/[redacted]}
+  printf '%s' "$text" | sed -E 's/(gh[pousr]_|github_pat_)[A-Za-z0-9_]+/[redacted]/g'
+}
+
 verify_attestations() {
   local dir=$1 sha=$2 mode var ref name digest failed=0 token='' out file
+  { set +o xtrace; } 2>/dev/null
   mode=$(attestation_mode)
   if [[ ! -x $GH_BIN ]]; then
     log "attestation verification unavailable: $GH_BIN is not installed"; failed=1
+  elif ! token=$(read_attest_token); then
+    log "attestation token file $ATTEST_TOKEN_FILE must be a regular file owned by $SECRET_FILE_OWNER, mode $SECRET_FILE_MODE, holding one token (contents not shown)"; failed=1
   else
-    [[ -f $ATTEST_TOKEN_FILE ]] && token=$(<"$ATTEST_TOKEN_FILE")
     out="$WORK/attest.json"
     verify_one() { # <subject> <expected digest hex or ''> <label>
-      if ! GH_TOKEN=$token GH_PROMPT_DISABLED=1 "$GH_BIN" attestation verify "$1" --repo "$ATTEST_REPO" --signer-workflow "$ATTEST_SIGNER_WORKFLOW" \
+      # The token travels only in the child's environment, never in argv, and stderr is redacted before it reaches the log.
+      if ! GH_TOKEN=$token GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 NO_COLOR=1 "$GH_BIN" attestation verify "$1" --repo "$ATTEST_REPO" --signer-workflow "$ATTEST_SIGNER_WORKFLOW" \
         --cert-oidc-issuer "$ATTEST_OIDC_ISSUER" --predicate-type "$ATTEST_PREDICATE_TYPE" --source-digest "$sha" --deny-self-hosted-runners \
         --format json >"$out" 2>"$WORK/attest.err"; then
-        log "no valid attestation for $3: $(head -c 300 "$WORK/attest.err" | tr '\n' ' ')"; return 1
+        log "no valid attestation for $3: $(head -c 300 "$WORK/attest.err" | redact_secret "$token" | tr '\n' ' ')"; return 1
       fi
       if [[ -n $2 ]] && ! grep -qF -- "$2" "$out"; then log "attestation for $3 does not name the expected digest"; return 1; fi
       grep -qF -- "$sha" "$out" || { log "attestation for $3 does not name the source commit"; return 1; }
@@ -429,6 +469,13 @@ preflight() {
   log "preflight passed: disk ${free_kib} KiB free, memory ${avail} KiB available"
 }
 
+# require_registry_credential: the root registry login must exist where Docker and gh will look for it (never printed).
+require_registry_credential() {
+  [[ -f $DOCKER_CREDENTIAL_FILE && ! -L $DOCKER_CREDENTIAL_FILE && $(stat -c '%U %a' "$DOCKER_CREDENTIAL_FILE") == "$SECRET_FILE_OWNER $SECRET_FILE_MODE" ]] \
+    || die "the registry credential $DOCKER_CREDENTIAL_FILE must exist as a regular file owned by $SECRET_FILE_OWNER with mode $SECRET_FILE_MODE (docker login ghcr.io as root)" 69
+  grep -qF '"ghcr.io"' "$DOCKER_CREDENTIAL_FILE" || die "$DOCKER_CREDENTIAL_FILE holds no ghcr.io login" 69
+}
+
 port_free() { ! ss -Hltn "sport = :$1" 2>/dev/null | grep -q .; }
 
 verify_recovery_point() { # <id> <compose.production.yml of the release>
@@ -540,6 +587,7 @@ cmd_deploy() {
   [[ $(meta_value "$rel/release.meta" source_sha) == "$R_SHA" && $(meta_value "$rel/release.meta" environment) == "$ENV_NAME" ]] || die 'release.meta disagrees with the request' 65
   problems=$(build_config_problems "$ENV_NAME" "$rel" "$ENV_FILE"); [[ -z $problems ]] || { printf '%s\n' "$problems" >&2; die 'baked build configuration does not match this environment' 65; }
   enforce_release_order "$R_RUN" || die "publishing run $R_RUN is not newer than the last successful deployment to $ENV_NAME: replaying or downgrading an older release is refused (publish again, or use rollback)" 65
+  require_registry_credential
   verify_attestations "$rel" "$R_SHA" || die 'release images are not cryptographically authorized by the publishing workflow (see docs/deploy/SECURITY-REVIEW.md)' 65
   SHARED_SET=$(shared_set_hash "$rel/release.images.env")
   if [[ $ENV_NAME == production ]]; then
