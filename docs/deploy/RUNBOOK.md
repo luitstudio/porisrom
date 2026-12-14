@@ -89,7 +89,8 @@ Dispatch `action=staging-start` (checks resources, ports, isolation, then starts
 1. SSH key, sudoers, entrypoint installation, GitHub environments and secrets, pinned host key (all unapplied).
 2. GHCR first publish (activation strategy, `ghcr-publish` protection), then the VPS registry credential.
 3. Read-only VPS inspection: existing project name and volumes, port 3100, Caddy configuration, who owns what under `/opt/porisrom`, and the pending reboot.
-4. Trusted-proxy application change and tests before production traffic.
+4. Trusted proxy: the application setting exists (`TRUSTED_PROXY`, disabled); verify the hop topology on staging and enable an exact peer before production traffic.
 5. Staging DNS records and Google OAuth client, Cloudinary account/namespace and database for staging.
 6. Backup-coordinator mTLS route design in Caddy.
-7. Optional: signed provenance verification on the server; database identity inside backup metadata (see `SECURITY-REVIEW.md`); a release identity endpoint; a Caddy syntax check on a machine where the binary may run.
+7. Signed provenance verification is implemented (`gh attestation verify`, default enforce) but unexercised: install `gh` on the VPS and confirm flags and API access on staging first. New backup sets record the database identity; take and restore-verify one before the first production migration. Optional: a release identity endpoint; a Caddy syntax check of the proposal on a machine where the binary may run.
+8. Frontend container health: collect `docker inspect` health output for the live container (see `SECURITY-REVIEW.md`, Phase 5.2); redeploying an image built from this branch brings the corrected `/api/health` check.

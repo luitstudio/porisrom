@@ -1,4 +1,6 @@
-# PROPOSED Caddy configuration. Nothing here has been applied; the existing server configuration was not read or
+# PROPOSED Caddy configuration, REFERENCE ONLY. It must NOT replace the live backup-coordinator.caddy,
+# public-domains.caddy or staging.caddy (which carry the mTLS boundary); compare and merge by hand after a read-only
+# inspection of those files (docs/deploy/CADDY-AND-TRUST-PROXY.md). Nothing here has been applied; the existing server configuration was not read or
 # modified. Merge it by hand into the existing Caddyfile after comparing, then `caddy validate` and `caddy reload`.
 # See docs/deploy/CADDY-AND-TRUST-PROXY.md for the topology reasoning and the trusted-proxy blocker.
 #
