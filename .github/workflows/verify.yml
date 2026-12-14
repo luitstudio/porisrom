@@ -309,9 +309,29 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  backup-capture-shell-harness:
+    name: Backup capture shell harness
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24.11.0
+      # Runs the real capture script in a disposable, labelled node:24-bookworm-slim container with fake docker/age/curl
+      # shims. Asserts that the database identity is written into a manifest-covered file. Never skipped silently.
+      - name: Run the backup capture shell harness
+        run: node scripts/run-backup-shell-harness.mjs
+
   ci-result:
     name: CI result
-    needs: [plan, verify, images, storage-maintenance-integration, backup-verifier-security-integration, dependency-security]
+    needs: [plan, verify, images, storage-maintenance-integration, backup-verifier-security-integration, backup-capture-shell-harness, dependency-security]
     # Runs whenever the pipeline was not deliberately deferred (including when `plan` itself failed, in
     # which case outputs.run is empty and the strict check below fails). A deferred push run skips this job.
     if: ${{ always() && needs.plan.outputs.run != 'false' }}

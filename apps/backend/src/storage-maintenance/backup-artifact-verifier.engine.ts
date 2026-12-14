@@ -5,7 +5,9 @@ import { relative, resolve, sep } from "node:path";
 import { BACKUP_ARTIFACT_INVENTORY, BACKUP_PROOF_METHOD, BACKUP_PROOF_VERSION, canonicalJson } from "@porisrom/shared-types";
 
 const artifacts = BACKUP_ARTIFACT_INVENTORY;
-const expectedFiles = new Set([...artifacts, "manifest.sha256", "metadata", "INTEGRITY_VERIFIED"]);
+const expectedFiles = new Set<string>([...artifacts, "manifest.sha256", "metadata", "INTEGRITY_VERIFIED"]);
+// Optional, manifest-covered database identity (sets captured before it existed have a three-line manifest and no such file).
+const IDENTITY_FILE = "database-identity";
 const requiredMetadata = ["set_id", "class", "capture_job_id", "capture_request_id", "lease_id", "generation", "attempt_id", "state"] as const;
 
 export type ArtifactVerificationBinding = {
@@ -51,11 +53,13 @@ export class BackupArtifactVerifierEngine {
     await mkdir(staging, { recursive: false });
     try {
       const sourceInventory = await inventory(source);
-      assertInventory(sourceInventory);
+      const manifestPreview = await readRegularText(source, "manifest.sha256");
+      const hasIdentity = manifestLists(manifestPreview, IDENTITY_FILE);
+      assertInventory(sourceInventory, hasIdentity);
       const metadata = parseMetadata(await readRegularText(source, "metadata"));
       assertMetadata(metadata, binding, candidateName);
-      const manifestText = await readRegularText(source, "manifest.sha256");
-      const manifest = parseManifest(manifestText);
+      const manifestText = manifestPreview; // the digest of this exact file is checked against the canonical binding below
+      const manifest = parseManifest(manifestText, hasIdentity);
       const manifestSha256 = await hashFile(within(source, "manifest.sha256"));
       if (manifestSha256 !== binding.manifestSha256) throw new ArtifactVerificationError("binding", "Manifest digest does not match canonical binding");
       const sourceFacts = new Map<string, FileFact>(); const artifactHashes: Record<string, string> = {};
@@ -68,6 +72,11 @@ export class BackupArtifactVerifierEngine {
         await copyRegularFile(sourcePath, within(staging, name), before);
       }
       await copyRegularFile(within(source, "manifest.sha256"), within(staging, "manifest.sha256"), await fileFact(within(source, "manifest.sha256")));
+      if (hasIdentity) {
+        const identityPath = within(source, IDENTITY_FILE); const before = await fileFact(identityPath);
+        if ((await hashFile(identityPath)) !== manifest.get(IDENTITY_FILE)) throw new ArtifactVerificationError("hash", "Database identity digest mismatch");
+        await copyRegularFile(identityPath, within(staging, IDENTITY_FILE), before);
+      }
       await copyRegularFile(within(source, "metadata"), within(staging, "metadata"), await fileFact(within(source, "metadata")));
       // Legacy marker is copied as an opaque compatibility artifact; never trusted as proof.
       await copyRegularFile(within(source, "INTEGRITY_VERIFIED"), within(staging, "INTEGRITY_VERIFIED"), await fileFact(within(source, "INTEGRITY_VERIFIED")));
@@ -109,11 +118,12 @@ function within(root: string, child: string) { const value = resolve(root, child
 async function assertDirectory(path: string) { const value = await lstat(path); if (!value.isDirectory() || value.isSymbolicLink()) throw new ArtifactVerificationError("inventory", "Candidate is not a regular directory"); }
 async function assertNotExists(path: string) { try { await access(path, fsConstants.F_OK); throw new ArtifactVerificationError("conflict", "Canonical identity already exists"); } catch (error) { if (error instanceof ArtifactVerificationError) throw error; } }
 async function inventory(root: string) { const entries = await readdir(root, { withFileTypes: true }); if (entries.some(entry => !entry.isFile() || entry.isSymbolicLink())) throw new ArtifactVerificationError("inventory", "Candidate contains unsafe filesystem object"); return new Set(entries.map(entry => entry.name)); }
-function assertInventory(actual: Set<string>) { if (actual.size !== expectedFiles.size || [...actual].some(name => !expectedFiles.has(name))) throw new ArtifactVerificationError("inventory", "Candidate inventory is incomplete or unexpected"); }
+function manifestLists(text: string, name: string) { return text.replace(/\r\n/g, "\n").split("\n").some(line => line.endsWith(`  ${name}`)); }
+function assertInventory(actual: Set<string>, hasIdentity = false) { const expected = hasIdentity ? new Set([...expectedFiles, IDENTITY_FILE]) : expectedFiles; if (actual.size !== expected.size || [...actual].some(name => !expected.has(name))) throw new ArtifactVerificationError("inventory", "Candidate inventory is incomplete or unexpected"); }
 async function readRegularText(root: string, name: string) { const path = within(root, name); await fileFact(path); return readFile(path, "utf8"); }
 function parseMetadata(text: string) { const out = new Map<string, string>(); for (const line of text.split("\n")) { if (!line) continue; const match = /^([a-z_]+)=(.*)$/.exec(line.replace(/\r$/, "")); if (!match || out.has(match[1])) throw new ArtifactVerificationError("metadata", "Malformed metadata"); out.set(match[1], match[2]); } return out; }
 function assertMetadata(metadata: Map<string, string>, binding: ArtifactVerificationBinding, candidateName: string) { for (const key of requiredMetadata) if (!metadata.get(key)) throw new ArtifactVerificationError("metadata", `Missing metadata: ${key}`); if (metadata.get("set_id") !== candidateName || metadata.get("class") !== binding.backupClass || metadata.get("capture_job_id") !== binding.captureJobId || metadata.get("capture_request_id") !== binding.captureRequestId || metadata.get("attempt_id") !== binding.captureAttemptId || metadata.get("lease_id") !== binding.leaseId || metadata.get("generation") !== String(binding.generation) || metadata.get("state") !== "created") throw new ArtifactVerificationError("binding", "Metadata does not match canonical binding"); }
-function parseManifest(text: string) { const values = new Map<string, string>(); const lines = text.replace(/\r\n/g, "\n").split("\n").filter(Boolean); if (lines.length !== artifacts.length) throw new ArtifactVerificationError("manifest", "Manifest inventory is invalid"); for (const line of lines) { const match = /^([a-f0-9]{64}) {2}([A-Za-z0-9._-]+)$/.exec(line); if (!match || !artifacts.includes(match[2] as typeof artifacts[number]) || values.has(match[2])) throw new ArtifactVerificationError("manifest", "Malformed manifest"); values.set(match[2], match[1]); } if (values.size !== artifacts.length) throw new ArtifactVerificationError("manifest", "Manifest is incomplete"); return values; }
+function parseManifest(text: string, hasIdentity = false) { const names: readonly string[] = hasIdentity ? [...artifacts, IDENTITY_FILE] : artifacts; const values = new Map<string, string>(); const lines = text.replace(/\r\n/g, "\n").split("\n").filter(Boolean); if (lines.length !== names.length) throw new ArtifactVerificationError("manifest", "Manifest inventory is invalid"); for (const line of lines) { const match = /^([a-f0-9]{64}) {2}([A-Za-z0-9._-]+)$/.exec(line); if (!match || !names.includes(match[2]) || values.has(match[2])) throw new ArtifactVerificationError("manifest", "Malformed manifest"); values.set(match[2], match[1]); } if (values.size !== names.length) throw new ArtifactVerificationError("manifest", "Manifest is incomplete"); return values; }
 async function fileFact(path: string): Promise<FileFact> { const value = await lstat(path); if (!value.isFile() || value.isSymbolicLink()) throw new ArtifactVerificationError("inventory", "Unsafe artifact object"); return { dev: value.dev, ino: value.ino, size: value.size, mtimeMs: value.mtimeMs }; }
 function sameFact(left: FileFact, right: FileFact) { return left.dev === right.dev && left.ino === right.ino && left.size === right.size && left.mtimeMs === right.mtimeMs; }
 async function hashFile(path: string) { const handle = await open(path, "r"); try { const hash = createHash("sha256"); const buffer = Buffer.allocUnsafe(1024 * 1024); for (;;) { const { bytesRead } = await handle.read(buffer, 0, buffer.length, null); if (!bytesRead) break; hash.update(buffer.subarray(0, bytesRead)); } return hash.digest("hex"); } finally { await handle.close(); } }

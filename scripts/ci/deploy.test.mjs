@@ -312,24 +312,53 @@ test("server entrypoint: a recovery point must belong to this database, not mere
   try {
     const set = join(dir, "20261201T021500Z-daily"); mkdirSync(set);
     const sh = (f) => f.replace(/\\/g, "/");
-    const write = (over = {}) => writeFileSync(join(set, "metadata"), Object.entries({ set_id: "20261201T021500Z-daily", created_at: "20261201T021500Z", class: "daily", postgres_image: "postgres:18.2-bookworm", state: "created", database_system_identifier: "7412345678901234567", database_name: "porisrom", ...over }).map(([k, v]) => `${k}=${v}`).join("\n") + "\n");
+    const name = "20261201T021500Z-daily";
+    const write = (over = {}) => writeFileSync(join(set, "metadata"), Object.entries({ set_id: name, created_at: "20261201T021500Z", class: "daily", postgres_image: "postgres:18.2-bookworm", state: "created", ...over }).map(([k, v]) => `${k}=${v}`).join("\n") + "\n");
+    // A set with a manifest-covered identity file; `seal` re-creates manifest.sha256 the way the capture script does.
+    const identity = (over = {}) => ({ set_id: name, database_system_identifier: "7412345678901234567", database_name: "porisrom", ...over });
+    const writeIdentity = (over = {}) => writeFileSync(join(set, "database-identity"), Object.entries(identity(over)).filter(([, v]) => v !== null).map(([k, v]) => `${k}=${v}`).join("\n") + "\n");
+    const seal = (withIdentity = true) => bash(`cd '${sh(set)}' && sha256sum --text database.dump.age ${withIdentity ? "database-identity" : ""} > manifest.sha256`);
+    writeFileSync(join(set, "database.dump.age"), "dump");
     const problems = (adopted, image = "postgres:18.2-bookworm", sysid = "7412345678901234567", db = "porisrom") => sourced(`recovery_metadata_problems '${sh(set)}' ${adopted} ${image} '${sysid}' '${db}'`).stdout.trim();
-    write(); assert.equal(problems("20261101T000000Z"), "");
+    write(); writeIdentity(); seal(); assert.equal(problems("20261101T000000Z"), "");
     assert.match(problems("20261201T030000Z"), /predates the recorded adoption/, "a set from before adoption cannot be tied to this database");
     assert.match(problems("20261101T000000Z", "postgres:16-alpine"), /captured from/);
     write({ created_at: "20260101T000000Z" }); assert.match(problems("20251101T000000Z"), /does not match the set name/);
     write({ state: "weird" }); assert.match(problems("20261101T000000Z"), /unexpected metadata state/);
-    // Database identity binding: the cluster system identifier AND the database name must match the adopted ones.
-    write(); assert.match(problems("20261101T000000Z", undefined, "7499999999999999999"), /different database/, "another cluster");
+    write();
+    // Mismatched identity: another cluster, another database, or a file that names another set.
+    assert.match(problems("20261101T000000Z", undefined, "7499999999999999999"), /different database/, "another cluster");
     assert.match(problems("20261101T000000Z", undefined, undefined, "otherdb"), /different database/, "another database in the same cluster");
-    write({ database_system_identifier: "7499999999999999999" }); assert.match(problems("20261101T000000Z"), /different database/);
-    // Historical sets (no identity) are inspectable but never authorize a migration; a missing half is not enough either.
-    write({ database_system_identifier: "", database_name: "" }); assert.match(problems("20261101T000000Z"), /carries no database identity/);
-    write({ database_name: "" }); assert.match(problems("20261101T000000Z"), /carries no database identity/);
-    write({ database_system_identifier: "" }); assert.match(problems("20261101T000000Z"), /carries no database identity/);
+    writeIdentity({ database_system_identifier: "7499999999999999999" }); seal(); assert.match(problems("20261101T000000Z"), /different database/);
+    writeIdentity({ set_id: "20261201T021500Z-weekly" }); seal(); assert.match(problems("20261101T000000Z"), /names a different set/);
+    writeIdentity({ database_name: null }); seal(); assert.match(problems("20261101T000000Z"), /malformed/);
+    // Modified AFTER sealing: the checksum manifest catches it even though the content would otherwise be acceptable.
+    writeIdentity(); seal(); assert.equal(problems("20261101T000000Z"), "");
+    writeIdentity({ database_system_identifier: "7412345678901234568" }); assert.match(problems("20261101T000000Z", undefined, "7412345678901234568"), /fails its checksum manifest/, "an edited identity file cannot be made to match");
+    writeIdentity(); assert.equal(problems("20261101T000000Z"), "", "restoring the sealed content passes again");
+    writeFileSync(join(set, "database.dump.age"), "tampered"); assert.match(problems("20261101T000000Z"), /fails its checksum manifest/, "any manifest-covered file");
+    writeFileSync(join(set, "database.dump.age"), "dump");
+    // Missing identity (every historical set): inspectable and restorable, never authorizes a migration; an identity file
+    // that the manifest does not list is ignored, not trusted.
+    seal(false); assert.match(problems("20261101T000000Z"), /no manifest-covered database identity/);
+    rmSync(join(set, "database-identity")); assert.match(problems("20261101T000000Z"), /no manifest-covered database identity/);
+    writeIdentity(); assert.match(problems("20261101T000000Z"), /no manifest-covered database identity/, "unlisted identity file");
+    seal(); rmSync(join(set, "database-identity")); assert.match(problems("20261101T000000Z"), /no manifest-covered database identity/, "listed but missing");
     // A missing or malformed adopted identity fails closed instead of matching an empty value.
-    write(); assert.match(problems("20261101T000000Z", undefined, "", ""), /missing or malformed/);
+    writeIdentity(); seal(); assert.match(problems("20261101T000000Z", undefined, "", ""), /missing or malformed/);
     assert.match(problems("20261101T000000Z", undefined, "abc", "porisrom"), /missing or malformed/);
+    // Restore evidence is bound to the set: it must carry the current manifest digest and the same identity.
+    writeIdentity(); seal();
+    const manifestSha = bash(`sha256sum '${sh(set)}/manifest.sha256' | cut -d' ' -f1`).stdout.trim();
+    const record = (over = {}) => writeFileSync(join(set, "RESTORE_VERIFIED"), Object.entries({ set_id: name, restore_verified_at: "2026-12-01T03:00:00Z", project: "porisrom_restore_x", database: "porisrom_restore_db", manifest_sha256: manifestSha, database_system_identifier: "7412345678901234567", database_name: "porisrom", ...over }).filter(([, v]) => v !== null).map(([k, v]) => `${k}=${v}`).join("\n") + "\n");
+    const valid = () => sourced(`rehearsal_record_valid '${sh(set)}/RESTORE_VERIFIED' 7412345678901234567 porisrom; echo "rc=$?"`).stdout.trim();
+    record(); assert.equal(valid(), "rc=0");
+    record({ set_id: "20261201T021500Z-weekly" }); assert.equal(valid(), "rc=1", "evidence for another set");
+    record({ manifest_sha256: "0".repeat(64) }); assert.equal(valid(), "rc=1", "evidence for another manifest digest");
+    record({ database_system_identifier: "7499999999999999999" }); assert.equal(valid(), "rc=1", "evidence for another cluster");
+    record({ database_name: "otherdb" }); assert.equal(valid(), "rc=1", "evidence for another database");
+    record({ database_name: null, database_system_identifier: null }); assert.equal(valid(), "rc=1", "historical evidence without identity");
+    record(); writeFileSync(join(set, "database.dump.age"), "changed"); assert.equal(valid(), "rc=1", "the set changed after the rehearsal");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -423,8 +452,14 @@ test("the entrypoint enforces adoption identity, interruption safety and fail-cl
   assert.match(e, /migration_listing_hash "\$target"/); assert.match(e, /different migration sets/); assert.match(e, /cannot read the previous release migration set/);
   // recovery evidence is tied to the adoption time and a restore-verified set taken after it
   assert.match(e, /recovery_metadata_problems/); assert.match(e, /taken after this database was adopted/);
-  assert.match(e, /recovery_identity_problems "\$\(dirname "\$candidate"\)"/, "the restore-verified rehearsal set must be identity-bound too");
-  assert.match(read("deploy/backup/porisrom-backup.sh"), /database_system_identifier=%s\\ndatabase_name=%s/, "capture records the database identity");
+  assert.match(e, /rehearsal_record_valid "\$candidate"/, "the restore-verified rehearsal record must be bound to its set and database identity");
+  const capture = read("deploy/backup/porisrom-backup.sh");
+  assert.match(capture, /database_system_identifier=%s\\ndatabase_name=%s/, "capture records the database identity");
+  assert.match(capture, /sha256sum database\.dump\.age production_public_assets\.tar\.age production_private_documents\.tar\.age database-identity > manifest\.sha256/, "the identity file is covered by the manifest");
+  assert.doesNotMatch(capture, /\\ndatabase_name=%s\\nstate=created/, "identity is not kept in the unprotected metadata file");
+  const rehearsal = read("deploy/backup/porisrom-restore-rehearsal.sh");
+  assert.match(rehearsal, /manifest_sha256=%s/); assert.match(rehearsal, /database_system_identifier\|database_name/, "rehearsal evidence records the set's manifest digest and database identity");
+  assert.match(e, /grep -qx "manifest_sha256=\$\(sha256sum/, "the entrypoint requires the rehearsal record to match the set's current manifest digest");
   // promotion enforced again on the server
   assert.match(e, /"shared_set":/); assert.match(e, /exact shared images is recorded on this server/);
 });

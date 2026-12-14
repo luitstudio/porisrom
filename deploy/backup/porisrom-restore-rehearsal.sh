@@ -42,6 +42,13 @@ age --decrypt -i "$IDENTITY_FILE" "$SET_DIR/production_public_assets.tar.age" | 
 age --decrypt -i "$IDENTITY_FILE" "$SET_DIR/production_private_documents.tar.age" | "${compose[@]}" exec -T assets tar -C /restore/private -xf -
 "${compose[@]}" exec -T postgres sh -ceu 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -c "SELECT current_database();"; test "$(psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atqc "SELECT count(*) FROM pg_constraint WHERE connamespace = '\''public'\''::regnamespace AND NOT convalidated")" = 0'
 record="$SET_DIR/.RESTORE_VERIFIED.$$"
-printf 'set_id=%s\nrestore_verified_at=%s\nproject=%s\ndatabase=%s\n' "$(basename "$SET_DIR")" "$(date -u +%FT%TZ)" "$PROJECT" "$RESTORE_POSTGRES_DB" > "$record"
+# Bind the rehearsal evidence to exactly this set: the digest of its manifest (which covers every artifact and the
+# database identity) and, when the set carries one, the production database identity it was taken from.
+manifest_digest=$(sha256sum "$SET_DIR/manifest.sha256" | cut -d' ' -f1)
+identity_lines=''
+if grep -q '  database-identity$' "$SET_DIR/manifest.sha256" && [[ -f $SET_DIR/database-identity ]]; then
+  identity_lines=$(grep -E '^(database_system_identifier|database_name)=' "$SET_DIR/database-identity" || true)
+fi
+printf 'set_id=%s\nrestore_verified_at=%s\nproject=%s\ndatabase=%s\nmanifest_sha256=%s\n%s\n' "$(basename "$SET_DIR")" "$(date -u +%FT%TZ)" "$PROJECT" "$RESTORE_POSTGRES_DB" "$manifest_digest" "$identity_lines" > "$record"
 mv -- "$record" "$SET_DIR/RESTORE_VERIFIED"
 printf '%s\n' 'Disposable restore completed and recorded as restore verified.'

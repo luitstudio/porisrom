@@ -26,6 +26,7 @@ cat > /work/fakebin/docker <<'EOF'
 set -Eeuo pipefail
 args="$*"; printf '%s\n' "$args" >> /work/docker.log
 if [[ "$args" == *pg_database_size* ]]; then printf '1\n'; exit 0; fi
+if [[ "$args" == *pg_control_system* ]]; then printf '7412345678901234567|porisrom\n'; exit 0; fi
 if [[ "$args" == *pg_dump* ]]; then printf 'FAKE-CUSTOM-PGDUMP\n'; exit 0; fi
 if [[ "$args" == *'du -sk /app/runtime/'* ]]; then printf '1\n'; exit 0; fi
 if [[ "$args" == *' tar '* ]]; then printf 'FAKE-ASSET-ARCHIVE\n'; exit 0; fi
@@ -103,6 +104,14 @@ try {
   assert.equal(metadata, "", "sets is a directory, not a file");
   const result = JSON.parse(await readFile(join(root, "backups", "results", "123e4567-e89b-42d3-a456-426614174000.123e4567-e89b-42d3-a456-426614174002.json"), "utf8"));
   assert.equal(result.outcome, "succeeded"); assert.equal(result.state, "integrity_verified");
+  // The database identity must be recorded in a file that the checksum manifest covers (and not only in metadata).
+  const { readdir } = await import("node:fs/promises");
+  const setNames = (await readdir(join(root, "backups", "sets"))).filter((name) => /^\d{8}T\d{6}Z-/.test(name)); assert.equal(setNames.length >= 1, true, "a published set exists");
+  const setDir = join(root, "backups", "sets", setNames[0]);
+  const identity = await readFile(join(setDir, "database-identity"), "utf8");
+  assert.equal(identity, `set_id=${setNames[0]}\ndatabase_system_identifier=7412345678901234567\ndatabase_name=porisrom\n`);
+  assert.match(await readFile(join(setDir, "manifest.sha256"), "utf8"), /^[0-9a-f]{64} {2}database-identity$/m, "manifest.sha256 lists database-identity");
+  assert.doesNotMatch(await readFile(join(setDir, "metadata"), "utf8"), /database_system_identifier/, "identity is not stored in the unprotected metadata file");
   const cuid = await execute("cuid"); assert.equal(cuid.code, 0, "CUID job identifiers must reach capture");
   const calls = await readFile(join(root, "curl.log"), "utf8"); assert.match(calls, /\/claim/); assert.match(calls, /\/validate/); assert.match(calls, /\/report/); assert.doesNotMatch(calls, /release|recover/);
   const failedReport = await execute("report_fail", { FAKE_REPORT_FAIL: "1" }); assert.notEqual(failedReport.code, 0);

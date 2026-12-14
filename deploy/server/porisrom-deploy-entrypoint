@@ -160,7 +160,7 @@ check_isolation() {
 # and a valid state. Historical sets (captured before identity was recorded) stay readable and restorable by an
 # operator, but a missing identity never authorizes a migration.
 recovery_metadata_problems() {
-  local dir=$1 adopted=$2 image=$3 want_sysid=${4:-} want_db=${5:-} name created pimage state sysid dbname
+  local dir=$1 adopted=$2 image=$3 want_sysid=${4:-} want_db=${5:-} name created pimage state
   name=$(basename "$dir")
   created=$(awk -F= '$1=="created_at"{print $2}' "$dir/metadata")
   pimage=$(awk -F= '$1=="postgres_image"{print $2}' "$dir/metadata")
@@ -172,17 +172,36 @@ recovery_metadata_problems() {
   recovery_identity_problems "$dir" "$want_sysid" "$want_db"
 }
 
-# Identity binding only (also used for the restore-verified rehearsal set).
+# Identity binding only (also used for the restore-verified rehearsal set). The identity is read from the
+# `database-identity` file, which must be listed in manifest.sha256 and pass the checksum manifest NOW (so editing or
+# swapping it is detected), and must name this very set.
 recovery_identity_problems() {
-  local dir=$1 want_sysid=${2:-} want_db=${3:-} sysid dbname
+  local dir=$1 want_sysid=${2:-} want_db=${3:-} name sysid dbname sid
+  name=$(basename "$dir")
   [[ $want_sysid =~ ^[0-9]+$ && $want_db =~ ^[A-Za-z0-9_]+$ ]] || { echo 'the adopted database identity is missing or malformed in the deployment state'; return; }
-  sysid=$(awk -F= '$1=="database_system_identifier"{print $2}' "$dir/metadata")
-  dbname=$(awk -F= '$1=="database_name"{print $2}' "$dir/metadata")
-  if [[ -z $sysid || -z $dbname ]]; then
-    echo "the set carries no database identity (captured before identity was recorded): it can be inspected but cannot authorize a migration; take a new backup and restore-verify it"
+  if [[ ! -f $dir/database-identity ]] || ! grep -q '  database-identity$' "$dir/manifest.sha256" 2>/dev/null; then
+    echo "the set carries no manifest-covered database identity (captured before identity was recorded): it can be inspected and restored by an operator but cannot authorize a migration; take a new backup and restore-verify it"; return
+  fi
+  (cd "$dir" && sha256sum --check --status manifest.sha256) 2>/dev/null || { echo "the set fails its checksum manifest (including database-identity)"; return; }
+  sid=$(awk -F= '$1=="set_id"{print $2}' "$dir/database-identity")
+  sysid=$(awk -F= '$1=="database_system_identifier"{print $2}' "$dir/database-identity")
+  dbname=$(awk -F= '$1=="database_name"{print $2}' "$dir/database-identity")
+  if [[ $sid != "$name" || -z $sysid || -z $dbname ]]; then
+    echo "database-identity is malformed or names a different set"
   elif [[ $sysid != "$want_sysid" || $dbname != "$want_db" ]]; then
     echo "the set belongs to a different database (cluster $sysid / $dbname), not the adopted $want_sysid / $want_db"
   fi
+}
+
+# rehearsal_record_valid <RESTORE_VERIFIED file> <system identifier> <database>: the rehearsal evidence must belong to the
+# set it sits in (set id, current manifest digest) and to the adopted database (identity-bearing, manifest-covered set).
+rehearsal_record_valid() {
+  local record=$1 sysid=$2 db=$3 dir
+  dir=$(dirname "$record")
+  [[ -f $record && ! -L $record && -z $(recovery_identity_problems "$dir" "$sysid" "$db") ]] || return 1
+  grep -qx "set_id=$(basename "$dir")" "$record" \
+    && grep -qx "manifest_sha256=$(sha256sum "$dir/manifest.sha256" | cut -d' ' -f1)" "$record" \
+    && grep -qx "database_system_identifier=$sysid" "$record" && grep -qx "database_name=$db" "$record"
 }
 
 # verify_attestations <release dir> <source sha>: cryptographic release authorization. Every one of the seven image
@@ -382,7 +401,7 @@ verify_recovery_point() { # <id> <compose.production.yml of the release>
   rv=''
   while IFS= read -r candidate; do
     [[ $(basename "$(dirname "$candidate")") > $adopted ]] && grep -qx "set_id=$(basename "$(dirname "$candidate")")" "$candidate" \
-      && [[ -f $(dirname "$candidate")/metadata && -z $(recovery_identity_problems "$(dirname "$candidate")" "$(identity_value system_identifier)" "$(identity_value database)") ]] && rv=$candidate && break
+      && rehearsal_record_valid "$candidate" "$(identity_value system_identifier)" "$(identity_value database)" && rv=$candidate && break
   done < <(find "$BACKUP_SETS" -mindepth 2 -maxdepth 2 -name RESTORE_VERIFIED -print 2>/dev/null | LC_ALL=C sort -r)
   [[ -n $rv ]] || die 'no restore-verified recovery point taken after this database was adopted exists: integrity alone is not recovery evidence' 76
   log "recovery evidence accepted: $id (integrity verified, ${age_h}h old, captured after adoption, a restore-verified set from this database exists)"
