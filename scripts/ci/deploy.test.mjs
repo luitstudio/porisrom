@@ -231,6 +231,18 @@ test("smoke test passes on a healthy deployment and fails on every kind of regre
       assert.match(result.out, /FAIL /);
     });
   }
+  // The public www website is a separate check: a healthy marketplace must not hide a broken landing site.
+  const { spawn: spawn2 } = await import("node:child_process");
+  const smokeWith = (base, www) => new Promise((resolve) => { let out = ""; const c = spawn2("bash", [smokeScript, "--mode", "custom", "--frontend-url", base, "--backend-url", base, "--admin-url", base, "--www-url", www]); c.stdout.on("data", (d) => (out += d)); c.on("close", (code) => resolve({ code, out })); });
+  await withMockServer(healthy, async (base) => {
+    await withMockServer((req, res) => { res.writeHead(200, goodHeaders); res.end("landing"); }, async (www) => { const r = await smokeWith(base, www); assert.equal(r.code, 0, r.out); assert.match(r.out, /PASS public website home \(www\)/); });
+    for (const status of [503, 307, 421]) await withMockServer((req, res) => { res.writeHead(status, goodHeaders); res.end(); }, async (www) => { const r = await smokeWith(base, www); assert.equal(r.code, 1, `www ${status}: ${r.out}`); assert.match(r.out, /FAIL public website home \(www\)/); });
+  });
+  const smoke = read("deploy/server/porisrom-smoke.sh");
+  assert.match(smoke, /production\) www_host=www\.porisrom\.com;/, "production covers the www site");
+  assert.match(smoke, /-H "Host: \$\{www_host:-www\.porisrom\.com\}"/, "loopback requests carry the www Host");
+  assert.match(smoke, /host_args=\(-H "Host: \$fe"\)/, "loopback requests carry the marketplace Host");
+  assert.match(smoke, /root_status='307'; root_location="https:\/\/\$fe\/dashboard"/, "the marketplace root must be exactly the dashboard redirect in production");
   assert.equal(runSmoke === undefined, false);
 });
 
@@ -362,46 +374,72 @@ test("server entrypoint: a recovery point must belong to this database, not mere
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("server entrypoint: images must carry a valid attestation from the publishing workflow (fail closed)", { skip: !hasBash }, () => {
+test("server entrypoint: images, manifest and deployment files must carry valid attestations (fail closed)", { skip: !hasBash }, () => {
   const dir = mkdtempSync(join(tmpdir(), "attest-test-"));
   try {
     const d = dir.replace(/\\/g, "/");
     const hex = (c) => c.repeat(64);
+    const SHA40 = "a".repeat(40);
     const vars = ["BACKEND", "FRONTEND", "ADMIN", "MIGRATE", "ADMISSION", "VERIFIER", "FINALIZER"];
     writeFileSync(join(dir, "release.images.env"), vars.map((v, i) => `PORISROM_${v}_IMAGE=ghcr.io/luitstudio/porisrom-${v.toLowerCase()}@sha256:${hex("abcdef1"[i])}`).join("\n") + "\n");
+    const files = ["release-manifest.json", "compose.production.yml", "compose.production.images.yml", "migration-role-shell-bootstrap.sql"];
+    for (const f of files) writeFileSync(join(dir, f), `content of ${f}\n`);
     mkdirSync(join(dir, "work"));
-    const stub = `#!/usr/bin/env bash\necho "$*" >> '${d}/gh.log'\n[[ -n \${FAKE_GH_FAIL_ON:-} && "$*" == *"$FAKE_GH_FAIL_ON"* ]] && { echo 'verification failed' >&2; exit 1; }\nexit 0\n`;
+    // The stub plays gh: it logs its arguments, prints a JSON-ish result naming the subject digest and commit, and can fail.
+    const stub = `#!/usr/bin/env bash\necho "$*" >> '${d}/gh.log'\n[[ -n \${FAKE_GH_FAIL_ON:-} && "$*" == *"$FAKE_GH_FAIL_ON"* ]] && { echo 'verification failed' >&2; exit 1; }\nsubject=$3\nif [[ -f $subject ]]; then digest=$(sha256sum "$subject" | cut -d' ' -f1); else digest=\${subject##*@sha256:}; fi\n[[ \${FAKE_GH_OMIT_DIGEST:-0} == 1 ]] && digest=none\n[[ \${FAKE_GH_OMIT_COMMIT:-0} == 1 ]] && printf '{"digest":"%s"}\\n' "$digest" || printf '{"digest":"%s","sourceRepositoryDigest":"%s"}\\n' "$digest" "$4"\nexit 0\n`.replace('"$4"', `"${SHA40}"`);
     writeFileSync(join(dir, "gh"), stub, { mode: 0o755 });
-    // A copy of the entrypoint wired to the stub and a scratch /etc/porisrom (the real paths are readonly constants).
     const copy = join(dir, "entry.sh");
     writeFileSync(copy, readFileSync(entry, "utf8").replace("readonly GH_BIN=/usr/bin/gh", `readonly GH_BIN=${d}/gh`).replace("readonly ENV_DIR=/etc/porisrom", `readonly ENV_DIR=${d}`));
-    const run = (env = {}, extra = "") => bash(`set +e; source '${d}/entry.sh'; set +e; WORK='${d}/work'; ${extra} verify_attestations '${d}' ${"a".repeat(40)}; echo "rc=$?"`, env);
+    const run = (env = {}, envName = "staging") => bash(`set +e; source '${d}/entry.sh'; set +e; ENV_NAME=${envName}; WORK='${d}/work'; verify_attestations '${d}' ${SHA40}; echo "rc=$?"`, env);
     const ok = run();
     assert.match(ok.stdout, /rc=0/); assert.match(ok.stdout, /attestations verified/);
     const calls = readFileSync(join(dir, "gh.log"), "utf8").trim().split("\n");
-    assert.equal(calls.length, 7, "every one of the seven images is verified");
+    assert.equal(calls.length, 7 + files.length, "seven images plus the manifest and every deployment file present");
     for (const c of calls) {
-      assert.match(c, /^attestation verify oci:\/\/ghcr\.io\/luitstudio\/porisrom-[a-z]+@sha256:[0-9a-f]{64} /);
+      assert.match(c, /^attestation verify /);
       assert.match(c, /--repo luitstudio\/porisrom /); assert.match(c, /--signer-workflow luitstudio\/porisrom\/\.github\/workflows\/publish-images\.yml /);
-      assert.match(c, new RegExp(`--source-digest ${"a".repeat(40)} `)); assert.match(c, /--deny-self-hosted-runners/);
+      assert.match(c, new RegExp(`--source-digest ${SHA40} `)); assert.match(c, /--deny-self-hosted-runners/);
+      assert.match(c, /--cert-oidc-issuer https:\/\/token\.actions\.githubusercontent\.com /); assert.match(c, /--predicate-type https:\/\/slsa\.dev\/provenance\/v1 /);
     }
-    // One image without a valid attestation blocks the whole release.
+    assert.equal(calls.filter((c) => /^attestation verify oci:\/\/ghcr\.io\/luitstudio\/porisrom-[a-z]+@sha256:[0-9a-f]{64} /.test(c)).length, 7);
+    // Any one failing subject (an image, the manifest or a Compose file) blocks the release; the output must name the digest and commit.
     assert.match(run({ FAKE_GH_FAIL_ON: "porisrom-finalizer" }).stdout, /no valid attestation for PORISROM_FINALIZER_IMAGE[\s\S]*rc=1/);
+    assert.match(run({ FAKE_GH_FAIL_ON: "release-manifest.json" }).stdout, /no valid attestation for bundle file release-manifest\.json[\s\S]*rc=1/);
+    assert.match(run({ FAKE_GH_FAIL_ON: "compose.production.yml" }).stdout, /no valid attestation for bundle file compose\.production\.yml[\s\S]*rc=1/);
+    assert.match(run({ FAKE_GH_OMIT_DIGEST: "1" }).stdout, /does not name the expected digest[\s\S]*rc=1/);
+    assert.match(run({ FAKE_GH_OMIT_COMMIT: "1" }).stdout, /does not name the source commit[\s\S]*rc=1/);
     // Missing gh fails closed.
     writeFileSync(join(dir, "entry2.sh"), readFileSync(copy, "utf8").replace(`readonly GH_BIN=${d}/gh`, `readonly GH_BIN=${d}/missing-gh`));
-    const noGh = bash(`set +e; source '${d}/entry2.sh'; set +e; WORK='${d}/work'; verify_attestations '${d}' ${"a".repeat(40)}; echo "rc=$?"`);
-    assert.match(noGh.stdout, /not installed[\s\S]*rc=1/);
-    // Audit mode is an explicit root-owned decision, and an unknown mode value is treated as enforce.
-    writeFileSync(join(dir, "attestation.mode"), "audit\n");
-    assert.match(run({ FAKE_GH_FAIL_ON: "porisrom-backend" }).stdout, /WITHOUT cryptographic release authorization[\s\S]*rc=0/);
-    writeFileSync(join(dir, "attestation.mode"), "off\n");
-    assert.match(run({ FAKE_GH_FAIL_ON: "porisrom-backend" }).stdout, /treating as enforce[\s\S]*rc=1/);
-    // The deploy path calls it before anything is pulled or promoted, and the workflow produces the attestation.
+    assert.match(bash(`set +e; source '${d}/entry2.sh'; set +e; ENV_NAME=production; WORK='${d}/work'; verify_attestations '${d}' ${SHA40}; echo "rc=$?"`).stdout, /not installed[\s\S]*rc=1/);
+    // The audit exception: staging only, explicit, expiring (<= 14 days). Production ignores it entirely.
+    const day = (offset) => new Date(Date.now() + offset * 86400000).toISOString().slice(0, 10);
+    writeFileSync(join(dir, "attestation.mode"), `audit until=${day(5)}\n`);
+    assert.match(run({ FAKE_GH_FAIL_ON: "porisrom-backend" }).stdout, /AUDIT EXCEPTION[\s\S]*rc=0/);
+    const prod = run({ FAKE_GH_FAIL_ON: "porisrom-backend" }, "production");
+    assert.match(prod.stdout, /rc=1/, "production never accepts audit mode"); assert.match(prod.stderr, /production always enforces/);
+    for (const bad of ["audit", "audit\n", `audit until=${day(-1)}`, `audit until=${day(30)}`, "audit until=2026-13-45", "off", "audit until=2999-01-01"]) {
+      writeFileSync(join(dir, "attestation.mode"), bad);
+      assert.match(run({ FAKE_GH_FAIL_ON: "porisrom-backend" }).stdout, /rc=1/, `'${bad.trim()}' must not open an exception`);
+    }
+    // Replay / downgrade: the publishing run must be newer than the last successful deployment of this environment.
+    const order = (history, run) => { mkdirSync(join(dir, "state"), { recursive: true }); writeFileSync(join(dir, "state", "history.jsonl"), history); return bash(`set +e; source '${d}/entry.sh'; set +e; STATE='${d}/state'; enforce_release_order ${run}; echo "rc=$?"`).stdout.trim(); };
+    const h = (status, action, runId) => `{"ts":"2026-12-01T00:00:00Z","environment":"production","action":"${action}","status":"${status}","publish_run":"${runId}"}\n`;
+    assert.equal(order("", 5), "rc=0", "first deployment");
+    assert.equal(order(h("succeeded", "deploy", 100), 101), "rc=0");
+    assert.equal(order(h("succeeded", "deploy", 100), 100), "rc=1", "the same run again");
+    assert.equal(order(h("succeeded", "deploy", 100), 99), "rc=1", "an older release is a downgrade");
+    assert.equal(order(h("succeeded", "deploy", 100) + h("failed_blocked", "deploy", 200), 101), "rc=0", "failed attempts do not advance the floor");
+    assert.equal(order(h("succeeded", "deploy", 100) + h("succeeded", "rollback", 0), 99), "rc=1", "a rollback entry does not lower the floor");
+    // Wiring: ordering and attestation checks run before anything is pulled, and the workflow produces both attestations.
     const e = readFileSync(entry, "utf8");
-    assert.ok(e.indexOf('verify_attestations "$rel" "$R_SHA"') > 0 && e.indexOf('verify_attestations "$rel" "$R_SHA"') < e.indexOf("docker pull --quiet"));
+    const iOrder = e.indexOf('enforce_release_order "$R_RUN"'), iAtt = e.indexOf('verify_attestations "$rel" "$R_SHA"');
+    assert.ok(iOrder > 0 && iOrder < iAtt && iAtt < e.indexOf("docker pull --quiet"));
+    assert.match(e, /"publish_run":"%s"/);
     const pub = read(".github/workflows/publish-images.yml");
-    assert.match(pub, /actions\/attest-build-provenance@[0-9a-f]{40} # v3\.2\.0/); assert.match(pub, /push-to-registry: true/);
-    assert.match(pub, /id-token: write/); assert.match(pub, /attestations: write/);
+    assert.equal((pub.match(/actions\/attest-build-provenance@[0-9a-f]{40} # v3\.2\.0/g) ?? []).length, 2, "image digests and the release manifest/deployment files");
+    assert.match(pub, /push-to-registry: true/);
+    for (const f of ["release/release-manifest.json", "deploy/compose.production.yml", "deploy/compose.production.images.yml", "deploy/compose.vps-staging.yml", "deploy/migration-role-shell-bootstrap.sql"]) assert.ok(pub.includes(f), f);
+    assert.equal((pub.match(/id-token: write/g) ?? []).length, 2); assert.equal((pub.match(/attestations: write/g) ?? []).length, 2);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

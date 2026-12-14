@@ -15,7 +15,7 @@
 set -uo pipefail
 export PATH="/usr/local/bin:/usr/bin:/bin:$PATH"
 
-env_name=''; mode=''; frontend_url=''; backend_url=''; admin_url=''
+env_name=''; mode=''; frontend_url=''; backend_url=''; admin_url=''; www_url=''; www_host=''
 while (($#)); do
   case "$1" in
     --env) env_name=${2:-}; shift 2;;
@@ -23,6 +23,7 @@ while (($#)); do
     --frontend-url) frontend_url=${2:-}; shift 2;;
     --backend-url) backend_url=${2:-}; shift 2;;
     --admin-url) admin_url=${2:-}; shift 2;;
+    --www-url) www_url=${2:-}; shift 2;;
     *) echo "usage error: unknown argument '$1'" >&2; exit 2;;
   esac
 done
@@ -31,7 +32,7 @@ resolve_args=(); host_args=(); root_status='200'; root_location=''
 case "$mode" in
   local|edge|public)
     case "$env_name" in
-      production) fe=app.porisrom.com; be=api.porisrom.com; ad=admin.porisrom.com; lfe=3000; lbe=4000; lad=3001;;
+      production) www_host=www.porisrom.com; fe=app.porisrom.com; be=api.porisrom.com; ad=admin.porisrom.com; lfe=3000; lbe=4000; lad=3001;;
       staging) fe=staging.porisrom.com; be=api-staging.porisrom.com; ad=admin-staging.porisrom.com; lfe=3300; lbe=4400; lad=3301;;
       *) echo 'usage error: --env must be staging or production' >&2; exit 2;;
     esac
@@ -39,10 +40,12 @@ case "$mode" in
     if [[ $mode == local ]]; then
       # The frontend rejects (421) any Host outside its site allowlist, so loopback page requests carry the real host.
       host_args=(-H "Host: $fe")
+      [[ -z $www_host ]] || www_url="http://127.0.0.1:$lfe"
       frontend_url="http://127.0.0.1:$lfe"; backend_url="http://127.0.0.1:$lbe"; admin_url="http://127.0.0.1:$lad"
     else
       frontend_url="https://$fe"; backend_url="https://$be"; admin_url="https://$ad"
-      if [[ $mode == edge ]]; then resolve_args=(--resolve "$fe:443:127.0.0.1" --resolve "$be:443:127.0.0.1" --resolve "$ad:443:127.0.0.1"); fi
+      [[ -z $www_host ]] || www_url="https://$www_host"
+      if [[ $mode == edge ]]; then resolve_args=(--resolve "$fe:443:127.0.0.1" --resolve "$be:443:127.0.0.1" --resolve "$ad:443:127.0.0.1"); [[ -z $www_host ]] || resolve_args+=(--resolve "$www_host:443:127.0.0.1"); fi
     fi;;
   custom) [[ -n $frontend_url && -n $backend_url && -n $admin_url ]] || { echo 'usage error: custom mode needs all three URLs' >&2; exit 2; };;
   *) echo 'usage error: --mode must be local, edge, public or custom' >&2; exit 2;;
@@ -97,6 +100,14 @@ fetch "$frontend_url/" "${host_args[@]}"
 if [[ $status == "$root_status" ]]; then
   if [[ -z $root_location || $(header location) == "$root_location" ]]; then pass "marketplace home (HTTP $status)"; else fail 'marketplace home' "unexpected redirect target '$(header location)'"; fi
 else fail 'marketplace home' "HTTP $status, expected exactly $root_status"; fi
+
+# Public website (production only; staging serves a single host). The www landing page is a separate canonical host
+# from the marketplace and must answer exactly 200 for its own Host, including through the loopback listener.
+if [[ -n $www_url ]]; then
+  www_extra=(); [[ $mode == local ]] && www_extra=(-H "Host: ${www_host:-www.porisrom.com}")
+  expect_status 'public website home (www)' "$www_url/" '^200$' "${www_extra[@]}"
+  security_headers 'public website'
+fi
 
 # Admin
 expect_status 'admin sign-in page' "$admin_url/login" '^200$'

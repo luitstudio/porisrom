@@ -351,6 +351,8 @@ jobs:
     permissions:
       contents: read
       packages: write # apply tags to already-verified digests
+      id-token: write # keyless signing of the release-manifest attestation (no stored signing secret)
+      attestations: write # store the attestation; the deployment server verifies it
     env:
       INPUT_SOURCE_SHA: ${{ inputs.source_sha }}
       INPUT_ENVIRONMENT: ${{ inputs.environment }}
@@ -417,6 +419,18 @@ jobs:
             echo "Manifest SHA-256: \`$(sha256sum release/release-manifest.json | cut -d' ' -f1)\` (record this with the manifest; deployments verify it)"
           } >> "$GITHUB_STEP_SUMMARY"
           (cd release && sha256sum release-manifest.json > release-manifest.json.sha256)
+      # The complete release (manifest: environment, commit, all seven digests) and the deployment files that the server
+      # will execute are attested together, so the server can refuse a bundle whose manifest or Compose files were not
+      # produced by this workflow for this commit.
+      - name: Attest the release manifest and deployment files
+        uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+        with:
+          subject-path: |
+            release/release-manifest.json
+            deploy/compose.production.yml
+            deploy/compose.production.images.yml
+            deploy/compose.vps-staging.yml
+            deploy/migration-role-shell-bootstrap.sql
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-manifest-${{ inputs.source_sha }}-${{ inputs.environment }}

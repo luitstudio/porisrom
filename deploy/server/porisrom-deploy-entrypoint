@@ -40,7 +40,9 @@ readonly POSTGRES_DATA_MOUNT=/var/lib/postgresql
 readonly GH_BIN=/usr/bin/gh
 readonly ATTEST_REPO='luitstudio/porisrom'
 readonly ATTEST_SIGNER_WORKFLOW='luitstudio/porisrom/.github/workflows/publish-images.yml'
-readonly ATTEST_MODE_FILE=$ENV_DIR/attestation.mode   # root-owned; 'enforce' (default when absent) or 'audit'
+readonly ATTEST_MODE_FILE=$ENV_DIR/attestation.mode   # root-owned; staging only: 'audit until=YYYY-MM-DD' (<=14 days)
+readonly ATTEST_OIDC_ISSUER='https://token.actions.githubusercontent.com'
+readonly ATTEST_PREDICATE_TYPE='https://slsa.dev/provenance/v1'
 readonly ATTEST_TOKEN_FILE=$ENV_DIR/attestation.gh-token # optional read-only token for the attestation API (root, 0600)
 
 log() { printf '[porisrom-deploy] %s\n' "$*" || true; }
@@ -204,33 +206,80 @@ rehearsal_record_valid() {
     && grep -qx "database_system_identifier=$sysid" "$record" && grep -qx "database_name=$db" "$record"
 }
 
+# attestation_mode: prints enforce or audit. PRODUCTION IS ALWAYS ENFORCE (the mode file is ignored and a note is
+# logged). On staging a bootstrap exception is possible only as an explicit, root-owned, EXPIRING file:
+#   audit until=YYYY-MM-DD      (at most 14 days ahead; an expired, malformed or longer value means enforce)
+attestation_mode() {
+  local content until now max
+  [[ -f $ATTEST_MODE_FILE ]] || { echo enforce; return; }
+  if [[ $ENV_NAME == production ]]; then log "ignoring $ATTEST_MODE_FILE: production always enforces attestations" >&2; echo enforce; return; fi
+  content=$(tr -d '\r\n' < "$ATTEST_MODE_FILE")
+  if [[ $content =~ ^audit\ until=([0-9]{4}-[0-9]{2}-[0-9]{2})$ ]]; then
+    until=$(date -u -d "${BASH_REMATCH[1]} 23:59:59" +%s 2>/dev/null) || { echo enforce; return; }
+    now=$(date -u +%s); max=$((now + 14 * 86400))
+    if ((until >= now && until <= max)); then echo audit; return; fi
+    log "attestation audit exception is expired or longer than 14 days; enforcing" >&2
+  else
+    log "$ATTEST_MODE_FILE is not 'audit until=YYYY-MM-DD'; enforcing" >&2
+  fi
+  echo enforce
+}
+
 # verify_attestations <release dir> <source sha>: cryptographic release authorization. Every one of the seven image
-# digests must carry a GitHub artifact attestation (Sigstore, keyless; no signing secret exists anywhere) that was
-# produced by THIS repository's publish-images workflow for exactly that digest and source commit. A compromised
-# deploy key can therefore name only digests the publishing workflow actually built; an arbitrary image that merely
-# exists in the organisation namespace has no such attestation and is refused. Mode 'audit' (explicit, root-owned
-# file) logs failures but does not block; it exists only to bootstrap staging and is never the default.
+# digests, the release manifest (environment, commit, all digests) and every Compose/SQL file of the bundle must carry
+# a GitHub artifact attestation (Sigstore, keyless; no signing secret exists anywhere) produced by THIS repository's
+# publish-images workflow for exactly that digest and source commit. A compromised deploy key can therefore name only
+# digests the publishing workflow actually built, and can ship only a manifest and Compose files it produced. An
+# arbitrary image that merely exists in the organisation namespace has no such attestation and is refused.
+# `gh attestation verify` resolves the oci:// reference to its digest and matches attestations by that subject digest;
+# the JSON result is additionally required to mention that digest and the source commit (defence in depth).
+# Replay/downgrade: see enforce_release_order.
 verify_attestations() {
-  local dir=$1 sha=$2 mode=enforce var ref failed=0 token=''
-  [[ -f $ATTEST_MODE_FILE ]] && mode=$(tr -d ' \r\n' < "$ATTEST_MODE_FILE")
-  [[ $mode == enforce || $mode == audit ]] || { log "invalid $ATTEST_MODE_FILE; treating as enforce"; mode=enforce; }
+  local dir=$1 sha=$2 mode var ref name digest failed=0 token='' out file
+  mode=$(attestation_mode)
   if [[ ! -x $GH_BIN ]]; then
     log "attestation verification unavailable: $GH_BIN is not installed"; failed=1
   else
     [[ -f $ATTEST_TOKEN_FILE ]] && token=$(<"$ATTEST_TOKEN_FILE")
-    for var in $IMAGE_VARS_REAL; do
-      ref=$(env_value "$dir/release.images.env" "$var")
-      if ! GH_TOKEN=$token GH_PROMPT_DISABLED=1 "$GH_BIN" attestation verify "oci://$ref" --repo "$ATTEST_REPO" \
-        --signer-workflow "$ATTEST_SIGNER_WORKFLOW" --source-digest "$sha" --deny-self-hosted-runners >/dev/null 2>"$WORK/attest-$var.err"; then
-        log "no valid attestation for $var ($ref): $(head -c 300 "$WORK/attest-$var.err" | tr '\n' ' ')"; failed=1
+    out="$WORK/attest.json"
+    verify_one() { # <subject> <expected digest hex or ''> <label>
+      if ! GH_TOKEN=$token GH_PROMPT_DISABLED=1 "$GH_BIN" attestation verify "$1" --repo "$ATTEST_REPO" --signer-workflow "$ATTEST_SIGNER_WORKFLOW" \
+        --cert-oidc-issuer "$ATTEST_OIDC_ISSUER" --predicate-type "$ATTEST_PREDICATE_TYPE" --source-digest "$sha" --deny-self-hosted-runners \
+        --format json >"$out" 2>"$WORK/attest.err"; then
+        log "no valid attestation for $3: $(head -c 300 "$WORK/attest.err" | tr '\n' ' ')"; return 1
       fi
+      if [[ -n $2 ]] && ! grep -qF -- "$2" "$out"; then log "attestation for $3 does not name the expected digest"; return 1; fi
+      grep -qF -- "$sha" "$out" || { log "attestation for $3 does not name the source commit"; return 1; }
+    }
+    for var in $IMAGE_VARS_REAL; do
+      ref=$(env_value "$dir/release.images.env" "$var"); digest=${ref##*@sha256:}
+      verify_one "oci://$ref" "$digest" "$var ($ref)" || failed=1
+    done
+    for name in release-manifest.json compose.production.yml compose.production.images.yml compose.vps-staging.yml migration-role-shell-bootstrap.sql; do
+      file="$dir/$name"; [[ -f $file ]] || continue
+      verify_one "$file" "$(sha256sum "$file" | cut -d' ' -f1)" "bundle file $name" || failed=1
     done
   fi
   if ((failed)); then
-    [[ $mode == audit ]] && { log "attestation mode is 'audit': continuing WITHOUT cryptographic release authorization"; return 0; }
+    if [[ $mode == audit ]]; then
+      log "AUDIT EXCEPTION (staging only, expires): continuing WITHOUT cryptographic release authorization"; return 0
+    fi
     return 1
   fi
-  log 'attestations verified for all seven images (repository, signer workflow, source commit, digest)'
+  log 'attestations verified: seven image digests, release manifest and deployment files (repository, signer workflow, source commit)'
+}
+
+# enforce_release_order <this publish run id>: replay and downgrade protection. A validly attested but OLDER release
+# (a vulnerable build, or another commit's manifest replayed with a genuine bundle) must not be deployed again by a
+# caller who only holds the deploy key. The publishing run id grows monotonically, so a deployment must come from a
+# publishing run newer than the last successful deployment to this environment. Returning to an older release is
+# `rollback` (images already on this server, fail-closed checks) or a new publish of the older commit.
+enforce_release_order() {
+  local run=$1 last=''
+  last=$(grep -F '"action":"deploy"' "$STATE/history.jsonl" 2>/dev/null | grep -F '"status":"succeeded"' | sed -n 's/.*"publish_run":"\([0-9]*\)".*/\1/p' | tail -n1 || true)
+  [[ -z $last ]] && return 0
+  [[ $run =~ ^[0-9]+$ ]] || return 1
+  ((run > last))
 }
 
 # ---------------------------------------------------------------- environment-specific context
@@ -257,8 +306,8 @@ compose_for() {
 
 history_append() { # status action release source_sha manifest recovery migrations_applied previous
   local line
-  line=$(printf '{"ts":"%s","environment":"%s","action":"%s","status":"%s","release_id":"%s","source_sha":"%s","manifest_sha256":"%s","shared_set":"%s","recovery_point":"%s","migrations_applied":%s,"previous_release":"%s"}' \
-    "$(date -u +%FT%TZ)" "$ENV_NAME" "$2" "$1" "$3" "$4" "$5" "${SHARED_SET:--}" "$6" "$7" "$8")
+  line=$(printf '{"ts":"%s","environment":"%s","action":"%s","status":"%s","release_id":"%s","source_sha":"%s","manifest_sha256":"%s","shared_set":"%s","recovery_point":"%s","migrations_applied":%s,"previous_release":"%s","publish_run":"%s"}' \
+    "$(date -u +%FT%TZ)" "$ENV_NAME" "$2" "$1" "$3" "$4" "$5" "${SHARED_SET:--}" "$6" "$7" "$8" "${R_RUN:-0}")
   install -d -m 0750 "$STATE"
   printf '%s\n' "$line" >> "$STATE/history.jsonl"
 }
@@ -490,6 +539,7 @@ cmd_deploy() {
   for var in $IMAGE_VARS_REAL; do ref=$(env_value "$rel/release.images.env" "$var"); grep -qF "\"reference\": \"$ref\"" "$rel/release-manifest.json" || die "manifest does not contain the reference for $var" 65; done
   [[ $(meta_value "$rel/release.meta" source_sha) == "$R_SHA" && $(meta_value "$rel/release.meta" environment) == "$ENV_NAME" ]] || die 'release.meta disagrees with the request' 65
   problems=$(build_config_problems "$ENV_NAME" "$rel" "$ENV_FILE"); [[ -z $problems ]] || { printf '%s\n' "$problems" >&2; die 'baked build configuration does not match this environment' 65; }
+  enforce_release_order "$R_RUN" || die "publishing run $R_RUN is not newer than the last successful deployment to $ENV_NAME: replaying or downgrading an older release is refused (publish again, or use rollback)" 65
   verify_attestations "$rel" "$R_SHA" || die 'release images are not cryptographically authorized by the publishing workflow (see docs/deploy/SECURITY-REVIEW.md)' 65
   SHARED_SET=$(shared_set_hash "$rel/release.images.env")
   if [[ $ENV_NAME == production ]]; then
