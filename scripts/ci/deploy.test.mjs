@@ -312,13 +312,24 @@ test("server entrypoint: a recovery point must belong to this database, not mere
   try {
     const set = join(dir, "20261201T021500Z-daily"); mkdirSync(set);
     const sh = (f) => f.replace(/\\/g, "/");
-    const write = (over = {}) => writeFileSync(join(set, "metadata"), Object.entries({ set_id: "20261201T021500Z-daily", created_at: "20261201T021500Z", class: "daily", postgres_image: "postgres:18.2-bookworm", state: "created", ...over }).map(([k, v]) => `${k}=${v}`).join("\n") + "\n");
-    const problems = (adopted, image = "postgres:18.2-bookworm") => sourced(`recovery_metadata_problems '${sh(set)}' ${adopted} ${image}`).stdout.trim();
+    const write = (over = {}) => writeFileSync(join(set, "metadata"), Object.entries({ set_id: "20261201T021500Z-daily", created_at: "20261201T021500Z", class: "daily", postgres_image: "postgres:18.2-bookworm", state: "created", database_system_identifier: "7412345678901234567", database_name: "porisrom", ...over }).map(([k, v]) => `${k}=${v}`).join("\n") + "\n");
+    const problems = (adopted, image = "postgres:18.2-bookworm", sysid = "7412345678901234567", db = "porisrom") => sourced(`recovery_metadata_problems '${sh(set)}' ${adopted} ${image} '${sysid}' '${db}'`).stdout.trim();
     write(); assert.equal(problems("20261101T000000Z"), "");
     assert.match(problems("20261201T030000Z"), /predates the recorded adoption/, "a set from before adoption cannot be tied to this database");
     assert.match(problems("20261101T000000Z", "postgres:16-alpine"), /captured from/);
     write({ created_at: "20260101T000000Z" }); assert.match(problems("20251101T000000Z"), /does not match the set name/);
     write({ state: "weird" }); assert.match(problems("20261101T000000Z"), /unexpected metadata state/);
+    // Database identity binding: the cluster system identifier AND the database name must match the adopted ones.
+    write(); assert.match(problems("20261101T000000Z", undefined, "7499999999999999999"), /different database/, "another cluster");
+    assert.match(problems("20261101T000000Z", undefined, undefined, "otherdb"), /different database/, "another database in the same cluster");
+    write({ database_system_identifier: "7499999999999999999" }); assert.match(problems("20261101T000000Z"), /different database/);
+    // Historical sets (no identity) are inspectable but never authorize a migration; a missing half is not enough either.
+    write({ database_system_identifier: "", database_name: "" }); assert.match(problems("20261101T000000Z"), /carries no database identity/);
+    write({ database_name: "" }); assert.match(problems("20261101T000000Z"), /carries no database identity/);
+    write({ database_system_identifier: "" }); assert.match(problems("20261101T000000Z"), /carries no database identity/);
+    // A missing or malformed adopted identity fails closed instead of matching an empty value.
+    write(); assert.match(problems("20261101T000000Z", undefined, "", ""), /missing or malformed/);
+    assert.match(problems("20261101T000000Z", undefined, "abc", "porisrom"), /missing or malformed/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -369,6 +380,8 @@ test("the entrypoint enforces adoption identity, interruption safety and fail-cl
   assert.match(e, /migration_listing_hash "\$target"/); assert.match(e, /different migration sets/); assert.match(e, /cannot read the previous release migration set/);
   // recovery evidence is tied to the adoption time and a restore-verified set taken after it
   assert.match(e, /recovery_metadata_problems/); assert.match(e, /taken after this database was adopted/);
+  assert.match(e, /recovery_identity_problems "\$\(dirname "\$candidate"\)"/, "the restore-verified rehearsal set must be identity-bound too");
+  assert.match(read("deploy/backup/porisrom-backup.sh"), /database_system_identifier=%s\\ndatabase_name=%s/, "capture records the database identity");
   // promotion enforced again on the server
   assert.match(e, /"shared_set":/); assert.match(e, /exact shared images is recorded on this server/);
 });

@@ -148,11 +148,14 @@ check_isolation() {
   return "$problems"
 }
 
-# recovery_metadata_problems <set dir> <adopted stamp> <postgres image>: binding of a backup set to THIS database.
-# Backup metadata carries no database identity, so the binding is: written by the production capture job (set name
-# and metadata agree), created after this database was adopted, same PostgreSQL image, and a valid state.
+# recovery_metadata_problems <set dir> <adopted stamp> <postgres image> <system identifier> <database name>:
+# binding of a backup set to THIS database. A set is bound only when it carries the PostgreSQL cluster system
+# identifier and database name of the adopted production database and they match the recorded ones exactly, it was
+# written by the production capture job (set name and metadata agree), created after adoption, same PostgreSQL image,
+# and a valid state. Historical sets (captured before identity was recorded) stay readable and restorable by an
+# operator, but a missing identity never authorizes a migration.
 recovery_metadata_problems() {
-  local dir=$1 adopted=$2 image=$3 name created pimage state
+  local dir=$1 adopted=$2 image=$3 want_sysid=${4:-} want_db=${5:-} name created pimage state sysid dbname
   name=$(basename "$dir")
   created=$(awk -F= '$1=="created_at"{print $2}' "$dir/metadata")
   pimage=$(awk -F= '$1=="postgres_image"{print $2}' "$dir/metadata")
@@ -161,6 +164,20 @@ recovery_metadata_problems() {
   [[ $pimage == "$image" ]] || echo "the set was captured from '$pimage', this deployment runs '$image'"
   state=$(awk -F= '$1=="state"{print $2}' "$dir/metadata")
   [[ $state == created || $state == integrity_verified || -z $state ]] || echo "unexpected metadata state '$state'"
+  recovery_identity_problems "$dir" "$want_sysid" "$want_db"
+}
+
+# Identity binding only (also used for the restore-verified rehearsal set).
+recovery_identity_problems() {
+  local dir=$1 want_sysid=${2:-} want_db=${3:-} sysid dbname
+  [[ $want_sysid =~ ^[0-9]+$ && $want_db =~ ^[A-Za-z0-9_]+$ ]] || { echo 'the adopted database identity is missing or malformed in the deployment state'; return; }
+  sysid=$(awk -F= '$1=="database_system_identifier"{print $2}' "$dir/metadata")
+  dbname=$(awk -F= '$1=="database_name"{print $2}' "$dir/metadata")
+  if [[ -z $sysid || -z $dbname ]]; then
+    echo "the set carries no database identity (captured before identity was recorded): it can be inspected but cannot authorize a migration; take a new backup and restore-verify it"
+  elif [[ $sysid != "$want_sysid" || $dbname != "$want_db" ]]; then
+    echo "the set belongs to a different database (cluster $sysid / $dbname), not the adopted $want_sysid / $want_db"
+  fi
 }
 
 # ---------------------------------------------------------------- environment-specific context
@@ -325,12 +342,13 @@ verify_recovery_point() { # <id> <compose.production.yml of the release>
   adopted=$(identity_value adopted_at)
   pg_image=$(sed -n 's/^    image: \(postgres:[^ ]*\)$/\1/p' "$2" | head -n1)
   [[ -n $pg_image ]] || die 'cannot determine the PostgreSQL image of this release' 76
-  problems=$(recovery_metadata_problems "$dir" "$adopted" "$pg_image")
+  problems=$(recovery_metadata_problems "$dir" "$adopted" "$pg_image" "$(identity_value system_identifier)" "$(identity_value database)")
   [[ -z $problems ]] || { printf '%s\n' "$problems" >&2; die "recovery point $id cannot be bound to this database" 76; }
   # A restore rehearsal must have succeeded for a set that also belongs to this database (taken after adoption).
   rv=''
   while IFS= read -r candidate; do
-    [[ $(basename "$(dirname "$candidate")") > $adopted ]] && grep -qx "set_id=$(basename "$(dirname "$candidate")")" "$candidate" && rv=$candidate && break
+    [[ $(basename "$(dirname "$candidate")") > $adopted ]] && grep -qx "set_id=$(basename "$(dirname "$candidate")")" "$candidate" \
+      && [[ -f $(dirname "$candidate")/metadata && -z $(recovery_identity_problems "$(dirname "$candidate")" "$(identity_value system_identifier)" "$(identity_value database)") ]] && rv=$candidate && break
   done < <(find "$BACKUP_SETS" -mindepth 2 -maxdepth 2 -name RESTORE_VERIFIED -print 2>/dev/null | LC_ALL=C sort -r)
   [[ -n $rv ]] || die 'no restore-verified recovery point taken after this database was adopted exists: integrity alone is not recovery evidence' 76
   log "recovery evidence accepted: $id (integrity verified, ${age_h}h old, captured after adoption, a restore-verified set from this database exists)"

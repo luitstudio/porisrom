@@ -84,7 +84,10 @@ check_capacity 'pre-staging'
 stamp=$(date -u +%Y%m%dT%H%M%SZ); set_name="${stamp}-${backup_class}"; work_dir="$STAGING_DIR/.${set_name}.$$"; final_dir="$SETS_DIR/$set_name"
 [[ ! -e $final_dir ]] || die 'backup set name collision; retry later'; mkdir "$work_dir"
 cleanup(){ rc=$?; if ((rc)); then rm -rf -- "$work_dir"; fi; exit "$rc"; }; trap cleanup EXIT
-printf 'set_id=%s\ncreated_at=%s\nclass=%s\npostgres_image=postgres:18.2-bookworm\ncapture_job_id=%s\nlease_id=%s\ngeneration=%s\nattempt_id=%s\nstate=created\n' "$set_name" "$stamp" "$backup_class" "$job_id" "$lease_id" "$generation" "$attempt_id" > "$work_dir/metadata"
+# Bind the set to the database it was taken from: PostgreSQL cluster system identifier and database name.
+db_identity=$("${compose[@]}" exec -T postgres sh -ceu 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atqc "SELECT system_identifier || chr(124) || current_database() FROM pg_control_system()"')
+[[ $db_identity =~ ^[0-9]+\|[A-Za-z0-9_]+$ ]] || die 'could not determine the database identity for the backup metadata'
+printf 'set_id=%s\ncreated_at=%s\nclass=%s\npostgres_image=postgres:18.2-bookworm\ncapture_job_id=%s\nlease_id=%s\ngeneration=%s\nattempt_id=%s\ndatabase_system_identifier=%s\ndatabase_name=%s\nstate=created\n' "$set_name" "$stamp" "$backup_class" "$job_id" "$lease_id" "$generation" "$attempt_id" "${db_identity%%|*}" "${db_identity#*|}" > "$work_dir/metadata"
 encrypt_stream(){ local output=$1; age -r "$AGE_RECIPIENT" -o "$work_dir/$output"; }
 check_capacity 'before-database'; log "creating ${backup_class} PostgreSQL archive"
 "${compose[@]}" exec -T postgres sh -ceu 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --format=custom --no-owner --no-acl --exclude-table-data=public.socket_io_attachments' | encrypt_stream database.dump.age
