@@ -93,4 +93,5 @@ Dispatch `action=staging-start` (checks resources, ports, isolation, then starts
 5. Staging DNS records and Google OAuth client, Cloudinary account/namespace and database for staging.
 6. Backup-coordinator mTLS route design in Caddy.
 7. Signed provenance verification is implemented (`gh attestation verify`, default enforce) but unexercised: install `gh` on the VPS and confirm flags and API access on staging first. New backup sets record the database identity; take and restore-verify one before the first production migration. Optional: a release identity endpoint; a Caddy syntax check of the proposal on a machine where the binary may run.
-8. Frontend container health: collect `docker inspect` health output for the live container (see `SECURITY-REVIEW.md`, Phase 5.2); redeploying an image built from this branch brings the corrected `/api/health` check.
+8. Rotate the exposed mTLS proxy token with `MTLS-PROXY-TOKEN-ROTATION.md` (operator action, approval needed). Install `gh` and the registry credential before the first attested deployment; the first run needs a staging check of flags and API access.
+9. Frontend container health: collect `docker inspect` health output for the live container (see `SECURITY-REVIEW.md`, Phase 5.2); redeploying an image built from this branch brings the corrected `/api/health` check.
