@@ -28,8 +28,9 @@ for (const file of files) {
     if (/pull_request_target/.test(line) && !/^\s*#/.test(line)) fail(`line ${index + 1}: pull_request_target is not allowed`);
     const write = line.match(/^(\s+)([a-z-]+):\s*write\s*(#.*)?$/);
     if (write) {
-      // The only write permission anywhere is `packages: write`, scoped to a job of the publishing workflow.
-      const allowed = file === "publish-images.yml" && write[2] === "packages" && write[1].length >= 6;
+      // Write permissions exist only in jobs of the publishing workflow: `packages` (push/tag) and, for the keyless
+      // signed provenance attestation, `id-token` and `attestations`. Nothing else, and never at workflow level.
+      const allowed = file === "publish-images.yml" && ["packages", "id-token", "attestations"].includes(write[2]) && write[1].length >= 6;
       if (!allowed) fail(`line ${index + 1}: write permission is not allowed here: ${line.trim()}`);
     }
     if (/permissions:\s*write-all/.test(line) || /secrets:\s*inherit/.test(line)) fail(`line ${index + 1}: forbidden broad permission/secret inheritance`);

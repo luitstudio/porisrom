@@ -141,6 +141,8 @@ jobs:
     permissions:
       contents: read
       packages: write # push to ghcr.io/<owner>/porisrom-*; the only job group with write access
+      id-token: write # keyless Sigstore signing of the build provenance attestation (no stored signing secret)
+      attestations: write # store the attestation; the deployment server verifies it before pulling
     strategy:
       fail-fast: false
       matrix:
@@ -264,6 +266,12 @@ jobs:
             echo "### Baked configuration verified \`${TARGET}\`"
             echo "- environment label: \`$label\`; declared API host \`$host\` found in bundles: $note; placeholder origins: none"
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Attest the image digest (signed SLSA provenance bound to this workflow and commit)
+        uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+        with:
+          subject-name: ${{ steps.cfg.outputs.name }}
+          subject-digest: ${{ steps.promo.outputs.promoted == 'true' && steps.promo.outputs.digest || steps.build.outputs.digest }}
+          push-to-registry: true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: digest-${{ matrix.target }}
