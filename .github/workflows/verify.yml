@@ -327,7 +327,14 @@ jobs:
       # Runs the real capture script in a disposable, labelled node:24-bookworm-slim container with fake docker/age/curl
       # shims. Asserts that the database identity is written into a manifest-covered file. Never skipped silently.
       - name: Run the backup capture shell harness
-        run: node scripts/run-backup-shell-harness.mjs
+        run: |
+          set -o pipefail
+          mkdir -p tmp/ci
+          node scripts/run-backup-shell-harness.mjs 2>&1 | tee tmp/ci/backup-shell-harness.log || {
+            # Surface the (non-secret, fixture-only) failure reason as an annotation as well.
+            echo "::error title=Backup capture shell harness::$(tail -c 1800 tmp/ci/backup-shell-harness.log | tr '\n' ' ' | sed 's/%/%25/g')"
+            exit 1
+          }
 
   ci-result:
     name: CI result
