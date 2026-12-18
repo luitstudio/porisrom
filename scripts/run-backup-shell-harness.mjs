@@ -96,6 +96,19 @@ touch /work/cert /work/key /work/ca; chmod 0600 /work/cert /work/key /work/ca
 bash -x /src/deploy/backup/porisrom-backup.sh --request /run/porisrom/backup-capture.request > /work/script.stdout 2> /work/script.stderr
 `.replaceAll("\\${", "${");
 
+// Set names have one-second precision and the capture script refuses a name that already exists (it never overwrites a
+// set). Every case that publishes into the shared fixture therefore starts strictly after the newest published set's
+// second; container and host share the kernel clock.
+async function afterNewestSet() {
+  const { readdir } = await import("node:fs/promises");
+  const stamps = (await readdir(join(root, "backups", "sets")).catch(() => [])).map((name) => /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z-/.exec(name)).filter(Boolean)
+    .map(([, y, mo, d, h, mi, se]) => Date.UTC(+y, +mo - 1, +d, +h, +mi, +se));
+  if (!stamps.length) return;
+  const wait = Math.max(...stamps) + 1000 + 250 - Date.now();
+  if (wait > 0) await new Promise((done) => setTimeout(done, wait));
+}
+const stderrOf = async (outcome) => (await readFile(join(root, "script.stderr"), "utf8").catch(() => JSON.stringify(outcome))).slice(-4000);
+
 async function execute(name, env = {}) {
   const result = await run(["run", "--rm", "--entrypoint", "bash", "--label", `com.porisrom.shell-harness=${id}`, "-e", `CASE_NAME=${name}`, ...Object.entries(env).flatMap(([key, value]) => ["-e", `${key}=${value}`]), "-v", `${repo}:/src:ro`, "-v", `${root}:/work`, "-v", `${join(root, "backups")}:/opt/porisrom/backups`, "node:24-bookworm-slim", "/work/fixture.sh"]).then(() => ({ code: 0 })).catch(error => ({ code: error.code ?? 1, stderr: `${error.stdout ?? ""}${error.stderr ?? ""}` }));
   await restoreFixtureOwnership(); // container has exited (--rm) before any host-side read
@@ -121,8 +134,10 @@ try {
   assert.equal(identity, `set_id=${setNames[0]}\ndatabase_system_identifier=7412345678901234567\ndatabase_name=porisrom\n`);
   assert.match(await readFile(join(setDir, "manifest.sha256"), "utf8"), /^[0-9a-f]{64} {2}database-identity$/m, "manifest.sha256 lists database-identity");
   assert.doesNotMatch(await readFile(join(setDir, "metadata"), "utf8"), /database_system_identifier/, "identity is not stored in the unprotected metadata file");
-  const cuid = await execute("cuid"); assert.equal(cuid.code, 0, "CUID job identifiers must reach capture");
+  await afterNewestSet();
+  const cuid = await execute("cuid"); if (cuid.code !== 0) assert.fail(`CUID job identifiers must reach capture: ${await stderrOf(cuid)}`);
   const calls = await readFile(join(root, "curl.log"), "utf8"); assert.match(calls, /\/claim/); assert.match(calls, /\/validate/); assert.match(calls, /\/report/); assert.doesNotMatch(calls, /release|recover/);
+  await afterNewestSet(); // so report_fail fails at reporting, not at the set-name guard
   const failedReport = await execute("report_fail", { FAKE_REPORT_FAIL: "1" }); assert.notEqual(failedReport.code, 0);
   const uncertain = JSON.parse(await readFile(join(root, "backups", "results", "123e4567-e89b-42d3-a456-426614174000.123e4567-e89b-42d3-a456-426614174002.json"), "utf8"));
   assert.equal(uncertain.outcome, "succeeded"); assert.equal(uncertain.state, "integrity_verified");
