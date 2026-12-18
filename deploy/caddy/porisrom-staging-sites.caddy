@@ -1,0 +1,65 @@
+# Porisrom STAGING sites. Installed as /etc/caddy/conf.d/porisrom-staging-sites.caddy by deploy/server/install-staging-caddy.sh
+# and picked up by the existing `import /etc/caddy/conf.d/*.caddy`. It does not replace or edit the main Caddyfile,
+# backup-coordinator.caddy, public-domains.caddy or staging.caddy (which currently carries production routing).
+#
+# Only the three staging hostnames, only the staging loopback ports (3300/3301/4400). Snippet names are prefixed so they
+# cannot collide with snippets already defined by the live files. __OPERATOR_IPS__ is replaced by the installer with the
+# validated operator addresses; loopback stays allowed so the on-server edge smoke test (curl --resolve ...:127.0.0.1) passes.
+
+(porisrom_stg_only) {
+	@porisrom_stg_denied not remote_ip 127.0.0.1 ::1 __OPERATOR_IPS__
+	respond @porisrom_stg_denied 403
+	header X-Robots-Tag "noindex, nofollow"
+}
+
+(porisrom_stg_headers) {
+	header {
+		Strict-Transport-Security "max-age=300"
+		-Server
+		defer
+	}
+}
+
+# No trusted_proxies: Caddy is the first hop, so the forwarded address is the real peer.
+(porisrom_stg_upstream) {
+	header_up X-Forwarded-For {remote_host}
+	header_up X-Real-IP {remote_host}
+}
+
+staging.porisrom.com {
+	import porisrom_stg_only
+	import porisrom_stg_headers
+	encode zstd gzip
+	# Next.js server actions accept 8 MiB; 10 MiB leaves room for multipart framing.
+	request_body {
+		max_size 10MiB
+	}
+	reverse_proxy 127.0.0.1:3300 {
+		import porisrom_stg_upstream
+	}
+}
+
+admin-staging.porisrom.com {
+	import porisrom_stg_only
+	import porisrom_stg_headers
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:3301 {
+		import porisrom_stg_upstream
+	}
+}
+
+api-staging.porisrom.com {
+	import porisrom_stg_only
+	import porisrom_stg_headers
+	request_body {
+		max_size 10MiB
+	}
+	# The backup-coordinator mTLS route lives only in backup-coordinator.caddy; never reachable through staging.
+	@porisrom_stg_internal path /internal /internal/*
+	respond @porisrom_stg_internal 404
+	# Socket.IO upgrades transparently; flush immediately for polling fallbacks.
+	reverse_proxy 127.0.0.1:4400 {
+		import porisrom_stg_upstream
+		flush_interval -1
+	}
+}
