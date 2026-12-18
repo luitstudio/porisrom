@@ -20,7 +20,7 @@
     "@nestjs/passport": "^11.0.5",
     "@nestjs/platform-express": "^11.2.12",
     "@nestjs/platform-socket.io": "11.2.12",
-    "@nestjs/websockets": "11.2.12",
+    "@nestjs/websockets": "12.7.0",
     "@porisrom/database": "workspace:*",
     "@porisrom/shared-types": "workspace:*",
     "@socket.io/postgres-adapter": "0.5.0",
