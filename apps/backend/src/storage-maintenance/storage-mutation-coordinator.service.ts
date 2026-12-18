@@ -144,6 +144,7 @@ export class StorageMutationCoordinator implements OnModuleInit, OnModuleDestroy
         throw new ConflictException("A capture request with a job cannot be reassigned");
       }
       if (request.authorizedCoordinatorPrincipalId === coordinatorPrincipalId) return request;
+      if (request.authorizedCoordinatorPrincipalId) throw new ConflictException("A system-assigned capture request cannot be reassigned");
       await this.assertAssignedPrincipalActive(tx, coordinatorPrincipalId);
       const next = await tx.backupCaptureRequest.update({ where: { id: request.id }, data: { authorizedCoordinatorPrincipalId: coordinatorPrincipalId } });
       await tx.backupCoordinatorActionLog.create({ data: { principalId: systemPrincipalId, action: "backup_capture_coordinator_assigned_by_scheduler", requestId: request.id, metadata: { authorizedCoordinatorPrincipalId: coordinatorPrincipalId, reason } } });

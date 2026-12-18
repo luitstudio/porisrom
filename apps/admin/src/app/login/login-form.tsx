@@ -1,6 +1,7 @@
 "use client";
 
-import { useActionState } from "react";
+import { useActionState, useState } from "react";
+import { Eye, EyeOff } from "lucide-react";
 
 import { login, type LoginState } from "./actions";
 
@@ -8,41 +9,44 @@ const initialState: LoginState = {};
 
 export function LoginForm() {
   const [state, formAction, isPending] = useActionState(login, initialState);
+  const [showPassword, setShowPassword] = useState(false);
 
   return (
-    <form action={formAction} className="mt-6 flex flex-col gap-4">
-      <div className="flex flex-col gap-1">
-        <label htmlFor="email" className="text-sm font-medium">
-          Email
+    <form action={formAction} className="admin-login-form">
+      <div className="admin-login-field">
+        <label htmlFor="email">
+          Email Address
         </label>
         <input
           id="email"
           name="email"
           type="email"
+          autoComplete="email"
+          placeholder="you@example.com"
           required
           disabled={isPending}
-          className="rounded-md border px-3 py-2 text-sm"
-          style={{ borderColor: "var(--border)", background: "var(--background)" }}
+          aria-invalid={Boolean(state.error)}
         />
       </div>
 
-      <div className="flex flex-col gap-1">
-        <label htmlFor="password" className="text-sm font-medium">
+      <div className="admin-login-field">
+        <label htmlFor="password">
           Password
         </label>
-        <input
+        <div className="admin-login-password"><input
           id="password"
           name="password"
-          type="password"
+          type={showPassword ? "text" : "password"}
+          autoComplete="current-password"
+          placeholder="••••••••"
           required
           disabled={isPending}
-          className="rounded-md border px-3 py-2 text-sm"
-          style={{ borderColor: "var(--border)", background: "var(--background)" }}
-        />
+          aria-invalid={Boolean(state.error)}
+        /><button type="button" className="admin-login-visibility" aria-label={showPassword ? "Hide password" : "Show password"} aria-pressed={showPassword} onClick={() => setShowPassword(!showPassword)} disabled={isPending}>{showPassword ? <EyeOff aria-hidden="true" /> : <Eye aria-hidden="true" />}</button></div>
       </div>
 
       {state.error && (
-        <p className="text-sm" style={{ color: "var(--danger)" }}>
+        <p className="admin-login-error" role="alert">
           {state.error}
         </p>
       )}
@@ -50,10 +54,9 @@ export function LoginForm() {
       <button
         type="submit"
         disabled={isPending}
-        className="mt-2 rounded-md px-3 py-2 text-sm font-medium text-white disabled:opacity-60"
-        style={{ background: "var(--primary)" }}
+        className="admin-login-submit"
       >
-        {isPending ? "Signing in..." : "Sign in"}
+        {isPending ? "Logging in…" : "Login"}
       </button>
     </form>
   );

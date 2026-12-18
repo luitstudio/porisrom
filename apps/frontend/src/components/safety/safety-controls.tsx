@@ -25,8 +25,8 @@ export function SafetyForm({ operation, id, targetUserId, children, label }: {
   </form>;
 }
 
-export function ReasonField() {
-  return <label className="block text-sm">Reason (10–2000 characters)<textarea name="reason" required minLength={10} maxLength={2000} className="mt-1 block w-full rounded border p-2" /></label>;
+export function ReasonField({ placeholder }: { placeholder?: string }) {
+  return <label className="block text-sm">Reason (10–2000 characters)<textarea name="reason" placeholder={placeholder} required minLength={10} maxLength={2000} className="mt-1 block w-full rounded border p-2" /></label>;
 }
 
 export function CounterpartSafety({ targetUserId }: { targetUserId: string }) {

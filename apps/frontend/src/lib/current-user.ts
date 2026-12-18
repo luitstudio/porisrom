@@ -11,7 +11,6 @@ export type CurrentUser = {
 };
 
 function resolveProfileCompleteness(user: CurrentUser) {
-  if (user.isOnboarded) return 100;
   return Math.max(0, Math.min(100, user.profileCompleteness));
 }
 

@@ -70,7 +70,7 @@ export const { handlers, auth, signIn, signOut } = NextAuth((request) => ({
         .map((value) => value.trim().split("=", 2))
         .find(([name]) => name === "porisrom_google_link_intent")?.[1];
       const authToken = linkIntentCookie
-        ? await getToken({ req: { headers: request!.headers }, secret: process.env.AUTH_SECRET })
+        ? await getToken({ req: { headers: request!.headers }, secret: process.env.AUTH_SECRET, secureCookie: (request!.headers.get("cookie") ?? "").includes("__Secure-authjs.session-token") })
         : null;
       const linkFlow = resolveGoogleLinkCallback(linkIntentCookie, authToken?.accessToken);
       if (linkFlow.kind === "result") return googleLinkCompletionPath(linkFlow.result);

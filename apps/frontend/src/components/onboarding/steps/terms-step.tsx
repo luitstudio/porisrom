@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import Link from "next/link";
 
 import {
   Accordion,
@@ -16,6 +17,7 @@ import type {
   FreelancerProfileData,
   OnboardingRole,
   PortfolioData,
+  IdentityReviewStatus,
 } from "@/lib/onboarding-types";
 
 type TermsStepProps = {
@@ -23,6 +25,10 @@ type TermsStepProps = {
   freelancerProfile: FreelancerProfileData;
   customerProfile: CustomerProfileData;
   portfolio: PortfolioData;
+  email: string;
+  identityDocumentStatus: IdentityReviewStatus;
+  onEditProfile: () => void;
+  onEditPortfolio: () => void;
   accepted: boolean;
   onAcceptedChange: (accepted: boolean) => void;
   onValidityChange: (valid: boolean) => void;
@@ -33,10 +39,16 @@ export function TermsStep({
   freelancerProfile,
   customerProfile,
   portfolio,
+  email,
+  identityDocumentStatus,
+  onEditProfile,
+  onEditPortfolio,
   accepted,
   onAcceptedChange,
   onValidityChange,
 }: TermsStepProps) {
+  const [termsAccepted, setTermsAccepted] = React.useState(accepted);
+  const [privacyAccepted, setPrivacyAccepted] = React.useState(accepted);
   React.useEffect(() => {
     onValidityChange(accepted);
   }, [accepted, onValidityChange]);
@@ -45,6 +57,8 @@ export function TermsStep({
     role === "freelancer"
       ? [
           { label: "Name", value: freelancerProfile.name },
+          { label: "Phone", value: freelancerProfile.phone },
+          { label: "Email", value: email },
           {
             label: "Location",
             value: [freelancerProfile.district, freelancerProfile.state]
@@ -57,6 +71,8 @@ export function TermsStep({
             value: freelancerProfile.professions.map((item) => item.name).join(", "),
           },
           { label: "Experience", value: freelancerProfile.experience },
+          { label: "About", value: freelancerProfile.about },
+          { label: "Identity review", value: ({ not_submitted: "Not submitted", pending: "Pending review", approved: "Approved", rejected: "Rejected" })[identityDocumentStatus] },
           {
             label: "Portfolio links",
             value: portfolio.links.filter(Boolean).length
@@ -95,23 +111,13 @@ export function TermsStep({
           </Accordion>
         </div>
 
-        <label className="flex min-h-14 cursor-pointer items-start gap-3 rounded-2xl bg-accent p-4 outline-none focus-within:ring-3 focus-within:ring-ring/50">
-          <Checkbox
-            checked={accepted}
-            onCheckedChange={(checked) => onAcceptedChange(checked === true)}
-            className="mt-0.5 size-5"
-          />
-          <span className="text-sm text-accent-foreground">
-            Yes, I have read and accept the Terms &amp; Conditions and Privacy
-            Policy.
-          </span>
-        </label>
+        <div className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4"><h2 className="text-base font-semibold">Agree to continue</h2>
+          <label className="flex items-start gap-3 text-sm"><Checkbox checked={termsAccepted} onCheckedChange={(checked) => { const next = checked === true; setTermsAccepted(next); onAcceptedChange(next && privacyAccepted); }} className="mt-0.5 size-5" /><span>I agree to the <Link className="underline" href="/terms" target="_blank">Terms &amp; Conditions</Link>.</span></label>
+          <label className="flex items-start gap-3 text-sm"><Checkbox checked={privacyAccepted} onCheckedChange={(checked) => { const next = checked === true; setPrivacyAccepted(next); onAcceptedChange(next && termsAccepted); }} className="mt-0.5 size-5" /><span>I agree to the Privacy Policy.</span></label>
+        </div>
       </div>
 
-      <SummaryCard
-        title="Your profile at a glance"
-        rows={summaryRows}
-      />
+      <div className="flex flex-col gap-3"><SummaryCard title="Review your information" rows={summaryRows} /><div className="flex gap-3"><button type="button" className="text-sm font-medium underline" onClick={onEditProfile}>Edit profile</button>{role === "freelancer" && <button type="button" className="text-sm font-medium underline" onClick={onEditPortfolio}>Edit portfolio</button>}</div></div>
     </div>
   );
 }

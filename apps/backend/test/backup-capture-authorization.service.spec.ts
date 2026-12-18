@@ -2,6 +2,7 @@ import { ConflictException } from "@nestjs/common";
 import { describe, expect, it } from "vitest";
 
 import { StorageMutationCoordinator } from "../src/storage-maintenance/storage-mutation-coordinator.service";
+import { authorizeDailyBackup } from "../src/storage-maintenance/authorize-daily-backup";
 
 type Request = { id: string; backupClass: "daily" | "weekly" | "monthly"; status: "pending" | "maintenance_draining" | "blocked_recovery" | "ready" | "cancelled"; authorizedCoordinatorPrincipalId?: string | null };
 type Job = { id: string; requestId: string; backupClass: Request["backupClass"]; leaseId: string; leaseGeneration: number; status: string };
@@ -15,6 +16,7 @@ function harness(options: { failure?: "job" | "state" | "coordinator-audit" | "a
   ];
   const jobs: Job[] = []; const events: any[] = []; const coordinatorAudits: any[] = []; const adminAudits: any[] = [];
   let jobNumber = 0; let transactionTail = Promise.resolve();
+  const operationCounts = { active: 0, failed: 0, fenced: 0 };
   const snapshot = () => structuredClone({ state, requests, jobs, events, coordinatorAudits, adminAudits, jobNumber });
   const restore = (saved: ReturnType<typeof snapshot>) => {
     Object.assign(state, saved.state);
@@ -28,7 +30,7 @@ function harness(options: { failure?: "job" | "state" | "coordinator-audit" | "a
       findUniqueOrThrow: async () => state,
       update: async ({ data }: any) => { if (options.failure === "state") throw new Error("state write failed"); if (data.generation?.increment) state.generation += data.generation.increment; Object.assign(state, Object.fromEntries(Object.entries(data).filter(([key]) => key !== "generation"))); return state; },
     },
-    storageMaintenanceOperation: { count: async () => 0 },
+    storageMaintenanceOperation: { count: async ({ where }: any) => operationCounts[where.status as keyof typeof operationCounts] ?? 0 },
     backupCoordinatorPrincipal: { findUnique: async ({ where }: any) => where.id === "backup-vps" ? { id: "backup-vps", active: true, certificates: [{ status: "active", notBefore: null, notAfter: null }] } : null },
     backupCaptureRequest: {
       findUniqueOrThrow: async ({ where }: any) => { const request = requests.find(candidate => candidate.id === where.id); if (!request) throw new Error("request missing"); return request; },
@@ -54,10 +56,37 @@ function harness(options: { failure?: "job" | "state" | "coordinator-audit" | "a
       try { return await callback(tx); } catch (error) { restore(saved); throw error; } finally { unlock(); }
     },
   };
-  return { coordinator: new StorageMutationCoordinator({ db } as never), state, requests, jobs, events, coordinatorAudits, adminAudits };
+  return { coordinator: new StorageMutationCoordinator({ db } as never), state, requests, jobs, events, coordinatorAudits, adminAudits, operationCounts };
 }
 
 describe("request-bound capture authorization", () => {
+  it("serializes concurrent one-shot invocations and rejects principal reassignment", async () => {
+    const test = harness(); test.state.mode = "inactive";
+    const [first, retry] = await Promise.all([
+      authorizeDailyBackup(test.coordinator, ["2026-12-02", "backup-vps"]),
+      authorizeDailyBackup(test.coordinator, ["2026-12-02", "backup-vps"]),
+    ]);
+    expect(first).toMatchObject({ status: "authorized", jobId: retry.status === "authorized" ? retry.jobId : "unexpected" });
+    expect(test.jobs).toHaveLength(1);
+    expect(test.requests.filter((request: any) => request.scheduleKey === "daily")).toHaveLength(1);
+    await expect(authorizeDailyBackup(test.coordinator, ["2026-12-02", "other-principal"])).rejects.toThrow();
+    expect(test.jobs).toHaveLength(1);
+  });
+  it("persists a drain without a job and authorizes the same request after quiescence", async () => {
+    const test = harness(); test.state.mode = "inactive"; test.operationCounts.active = 1;
+    const args = ["2026-12-03", "backup-vps"];
+    const first = await authorizeDailyBackup(test.coordinator, args);
+    expect(first.status).toBe("draining"); expect(test.jobs).toHaveLength(0);
+    test.operationCounts.active = 0; test.state.mode = "quiescent";
+    const resumed = await authorizeDailyBackup(test.coordinator, args);
+    expect(resumed).toMatchObject({ status: "authorized", requestId: first.requestId });
+    expect(test.jobs).toHaveLength(1);
+  });
+  it("blocks unresolved failed operations and creates no lease", async () => {
+    const test = harness(); test.state.mode = "inactive"; test.operationCounts.failed = 1;
+    expect(await authorizeDailyBackup(test.coordinator, ["2026-12-04", "backup-vps"])).toMatchObject({ status: "recovery_required" });
+    expect(test.state.captureLeaseId).toBeNull(); expect(test.jobs).toHaveLength(0);
+  });
   it("atomically creates one generation-bound job, state lease, event, and both audit records", async () => {
     const test = harness();
     const result = await test.coordinator.authorizeBackupCaptureRequest("active-admin", "daily-request", "daily capture");

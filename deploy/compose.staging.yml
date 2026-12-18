@@ -1,6 +1,9 @@
 # Explicitly separate from the existing developer compose project and volumes.
 name: porisrom-staging-simulation
 x-api-environment: &api-environment
+  # Express trust-proxy for request.ip. Staging is where the Caddy/Docker hop topology is verified first; keep 'disabled'
+  # until an exact gateway IP/CIDR has been confirmed (docs/deploy/CADDY-AND-TRUST-PROXY.md).
+  TRUSTED_PROXY: ${TRUSTED_PROXY:-disabled}
   NODE_ENV: production
   DATABASE_URL: ${DATABASE_URL:?Supply the staging database URL}
   JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?Supply access secret}

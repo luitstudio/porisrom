@@ -3,11 +3,12 @@ import { NextResponse, type NextRequest, type NextFetchEvent } from "next/server
 
 import { authConfig } from "@/auth.config";
 import { backendFetch } from "@/lib/backend-api";
+import { ALLOWED_HOSTS, APEX_HOST, APP_HOST, APP_ORIGIN, PUBLIC_HOST, PUBLIC_ORIGIN, SINGLE_HOST, isAppRoute } from "@/lib/site-domains";
 
 const { auth } = NextAuth(authConfig);
 
 function dashboardPathFor(role: "freelancer" | "client" | "admin" | null) {
-  // Admins have no workflow inside apps/frontend — the real admin console is
+  // Admins have no workflow inside apps/frontend â€” the real admin console is
   // the separate apps/admin app (Phase 9), so just send them to the homepage.
   if (role === "admin") return "/";
   if (role === "freelancer") return "/dashboard/freelancer";
@@ -21,7 +22,9 @@ const authenticatedProxy = auth(async (req) => {
   const { pathname } = nextUrl;
   if (session?.error === "RefreshPending") return NextResponse.json({ message: "Session refresh in progress. Retry shortly." }, { status: 409, headers: { "Retry-After": "1" } });
 
-  const isAuthPage = pathname.startsWith("/auth");
+  // The linking completion handler must clear its intent cookie and report the
+  // result before normal authenticated auth-page redirects apply.
+  const isAuthPage = pathname.startsWith("/auth") && pathname !== "/auth/google-link-result";
   const isOnboardingPage = pathname.startsWith("/onboarding");
   const isDashboardPage = pathname.startsWith("/dashboard");
 
@@ -39,6 +42,7 @@ const authenticatedProxy = auth(async (req) => {
   if (isAuthPage) {
     try { await backendFetch("/auth/me", { accessToken: session.accessToken }); }
     catch { return NextResponse.next(); }
+    if (role === "admin" && nextUrl.hostname === APP_HOST) return NextResponse.redirect(PUBLIC_ORIGIN);
     const target = isOnboarded ? dashboardPathFor(role) : "/onboarding";
     return NextResponse.redirect(new URL(target, nextUrl));
   }
@@ -55,7 +59,7 @@ const authenticatedProxy = auth(async (req) => {
       return NextResponse.next();
     }
     if (authoritative.role === "admin") {
-      return NextResponse.redirect(new URL("/", nextUrl));
+      return NextResponse.redirect(nextUrl.hostname === APP_HOST ? PUBLIC_ORIGIN : new URL("/", nextUrl));
     }
     if (!authoritative.isOnboarded) {
       return NextResponse.redirect(new URL("/onboarding", nextUrl));
@@ -73,6 +77,38 @@ const authenticatedProxy = auth(async (req) => {
 });
 
 export default async function proxy(request: NextRequest, event: NextFetchEvent) {
+  const { pathname, search } = request.nextUrl;
+
+  // Next.js standalone can expose 0.0.0.0 as nextUrl.hostname.
+  // Validate the actual HTTP Host against a fixed production allowlist.
+  const rawHost = request.headers.get("host") ?? request.nextUrl.host;
+  const hostname = rawHost.toLowerCase();
+
+  if (process.env.NODE_ENV === "production" &&
+      !ALLOWED_HOSTS.includes(hostname)) {
+    return new NextResponse("Unrecognized host", { status: 421 });
+  }
+
+  // Normalize the URL after validating the HTTP Host.
+  // Never derive a redirect destination from X-Forwarded-Host.
+  if (process.env.NODE_ENV === "production") {
+    request.nextUrl.hostname = hostname;
+    request.nextUrl.protocol = "https:";
+  }
+
+  if ((APEX_HOST !== null && hostname === APEX_HOST) || (!SINGLE_HOST && hostname === PUBLIC_HOST && isAppRoute(pathname))) {
+    if (!["GET", "HEAD"].includes(request.method)) return new NextResponse("Wrong host", { status: 421 });
+    // OAuth callback parameters must never be forwarded to another host.
+    if (pathname === "/api/auth" || pathname.startsWith("/api/auth/")) return new NextResponse("Wrong host", { status: 421 });
+    const origin = hostname === APEX_HOST ? PUBLIC_ORIGIN : APP_ORIGIN;
+    const destination = new URL(origin);
+    destination.pathname = pathname;
+    destination.search = search;
+    return NextResponse.redirect(destination, 302);
+  }
+  if (!SINGLE_HOST && hostname === APP_HOST && pathname === "/") {
+    return NextResponse.redirect(new URL("/dashboard", APP_ORIGIN));
+  }
   // Auth.js types this wrapper as a route handler although its runtime also
   // supports Next proxy events; retain the real event for middleware execution.
   const response = await authenticatedProxy(request, event as unknown as Parameters<typeof authenticatedProxy>[1]);
@@ -102,5 +138,6 @@ export default async function proxy(request: NextRequest, event: NextFetchEvent)
 }
 
 export const config = {
-  matcher: ["/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)"],
+  // `api/health$` (exact) is the container liveness probe; it carries no Host, session or redirect logic.
+  matcher: ["/((?!_next/static|_next/image|favicon.ico|api/health$|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)"],
 };

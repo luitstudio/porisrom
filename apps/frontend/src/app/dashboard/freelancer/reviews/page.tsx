@@ -7,5 +7,5 @@ import { ReviewsDashboard } from "@/components/dashboard/freelancer/reviews-dash
 export default async function ReviewsPage() {
   const session = await auth();
   if (!session?.accessToken || session.user.role !== "freelancer") redirect("/auth/login");
-  return <ReviewsDashboard initialData={await getFreelancerReviewDashboardAction()} />;
+  return <ReviewsDashboard initialData={await getFreelancerReviewDashboardAction()} accessToken={session.accessToken} name={session.user.name ?? ""} />;
 }

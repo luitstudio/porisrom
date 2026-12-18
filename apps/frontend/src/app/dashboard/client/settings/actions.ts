@@ -1,10 +1,17 @@
 "use server";
 
 import { auth } from "@/auth";
-import { backendFetch, getBackendUrl } from "@/lib/backend-api";
+import { backendFetch, BackendApiError, getBackendUrl } from "@/lib/backend-api";
 
 export type UpdateCompanyProfileInput = {
   companyName: string;
+  name?: string;
+  contactPerson?: string;
+  phone?: string;
+  district?: string;
+  businessCategory?: string;
+  hiringPurpose?: string;
+  websiteUrl?: string;
   logoUrl: string;
   about: string;
   address: string;
@@ -30,7 +37,8 @@ export async function updateCompanyProfileAction(
       body: input,
     });
     return { success: true };
-  } catch {
+  } catch (error) {
+    if (error instanceof BackendApiError && error.status === 400) return { success: false, error: error.message };
     return { success: false, error: "We couldn't save your company profile. Please try again." };
   }
 }

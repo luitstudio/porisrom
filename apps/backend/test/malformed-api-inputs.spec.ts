@@ -51,7 +51,7 @@ describe("malformed API input validation", () => {
         deleteMany: vi.fn(),
         createMany: vi.fn(),
       },
-      user: { update: vi.fn() },
+      user: { findUnique: vi.fn().mockResolvedValue({ isOnboarded: true, phone: "+919876543210" }), update: vi.fn() },
     };
     const service = new CompanyProfileService(
       prismaService({ $transaction: vi.fn((callback) => callback(tx)) }),
@@ -84,7 +84,7 @@ describe("malformed API input validation", () => {
         deleteMany: vi.fn(),
         createMany: vi.fn(),
       },
-      user: { update: vi.fn() },
+      user: { findUnique: vi.fn().mockResolvedValue({ isOnboarded: true }), update: vi.fn() },
     };
     const service = new FreelancerProfileService(
       prismaService({ $transaction: vi.fn((callback) => callback(tx)) }),
@@ -118,7 +118,7 @@ describe("malformed API input validation", () => {
         deleteMany: vi.fn(),
         createMany: vi.fn(),
       },
-      user: { update: vi.fn() },
+      user: { findUnique: vi.fn().mockResolvedValue({ isOnboarded: true }), update: vi.fn() },
     };
     const service = new FreelancerProfileService(
       prismaService({ $transaction: vi.fn((callback) => callback(tx)) }),

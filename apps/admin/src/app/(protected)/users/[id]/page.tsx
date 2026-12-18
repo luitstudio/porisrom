@@ -17,6 +17,11 @@ type ModerationProfile = {
   id: string;
   bio?: string | null;
   companyName?: string;
+  clientType?: "company" | "individual" | null;
+  businessCategoryLabel?: string | null;
+  hiringPurposeLabel?: string | null;
+  contactPerson?: string | null;
+  websiteUrl?: string | null;
   about?: string | null;
   address?: string | null;
   state?: string | null;
@@ -31,7 +36,7 @@ type ModerationProfile = {
   skills?: { skill: { id: string; name: string } }[];
   portfolioItems?: { id: string; title: string; type: string; url: string }[];
 };
-type ModerationDetail = { id: string; name: string; role: "freelancer" | "client"; status: string; isOnboarded: boolean; profile: ModerationProfile };
+type ModerationDetail = { id: string; name: string; email?: string; phone?: string | null; role: "freelancer" | "client"; status: string; isOnboarded: boolean; profile: ModerationProfile };
 
 function Field({ label, value }: { label: string; value?: string | null }) {
   return <div><dt className="text-sm font-medium" style={{ color: "var(--muted)" }}>{label}</dt><dd className="mt-1 break-words">{value || "Not provided"}</dd></div>;
@@ -60,6 +65,7 @@ export default async function ProfileReviewPage({ params }: { params: Promise<{ 
         </div>
         <dl className="grid gap-4 sm:grid-cols-2">
           <Field label="Account name" value={detail.name} />
+          {detail.role === "client" && <><Field label="Client type" value={profile.clientType ?? "Legacy / unclassified"} /><Field label="Email" value={detail.email} /><Field label="Phone" value={detail.phone} /><Field label="District" value={profile.district} />{profile.clientType === "company" && <><Field label="Business category" value={profile.businessCategoryLabel} /><Field label="Contact person" value={profile.contactPerson} /><Field label="Website or social link" value={profile.websiteUrl} /></>}{profile.clientType === "individual" && <Field label="Hiring purpose" value={profile.hiringPurposeLabel} />}</>}
           <Field label="Account status" value={detail.status} />
           <Field label="Onboarding" value={detail.isOnboarded ? "Complete" : "Incomplete"} />
           <Field label="Address" value={profile.address} />

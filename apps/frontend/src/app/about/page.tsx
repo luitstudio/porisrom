@@ -12,6 +12,7 @@ import {
 import type { Metadata } from "next";
 
 import { auth } from "@/auth";
+import { appPath } from "@/lib/site-domains";
 import { Footer } from "@/components/layout/footer";
 import { Navbar } from "@/components/layout/navbar";
 
@@ -153,7 +154,7 @@ export default async function AboutPage() {
                     <ArrowUpRight className="size-4" aria-hidden="true" />
                   </Link>
                   <Link
-                    href="/auth/signup"
+                    href={appPath("/auth/signup")}
                     className="inline-flex min-h-11 items-center rounded-full border border-primary/20 bg-white px-5 py-2.5 text-sm font-semibold text-foreground transition-colors hover:border-primary/40 hover:text-primary focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
                   >
                     Join Porisrom

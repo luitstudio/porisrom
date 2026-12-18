@@ -58,11 +58,25 @@ export class FreelancerProfileController {
     return this.freelancerProfileService.upsertOwn(user.userId, dto);
   }
 
+  @Patch("me/draft")
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles("freelancer")
+  saveDraft(@CurrentUser() user: CurrentUserPayload, @Body() dto: UpdateFreelancerProfileDto) {
+    return this.freelancerProfileService.saveDraft(user.userId, dto);
+  }
+
+  @Post("me/complete-onboarding")
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles("freelancer")
+  completeOnboarding(@CurrentUser() user: CurrentUserPayload) {
+    return this.freelancerProfileService.completeOnboarding(user.userId);
+  }
+
   @Post("me/identity-document")
   @StorageMutation()
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles("freelancer")
-  @UseInterceptors(FileInterceptor("document", { limits: { fileSize: 1024 * 1024 + 1 } }))
+  @UseInterceptors(FileInterceptor("document", { limits: { fileSize: 1024 * 1024 } }))
   uploadIdentityDocument(@CurrentUser() user: CurrentUserPayload, @UploadedFile() file?: Express.Multer.File) {
     return this.identityDocumentService.uploadForFreelancer(user.userId, file);
   }
@@ -71,7 +85,7 @@ export class FreelancerProfileController {
   @StorageMutation()
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles("freelancer")
-  @UseInterceptors(FileInterceptor("photo", { limits: { fileSize: 2 * 1024 * 1024 + 1 } }))
+  @UseInterceptors(FileInterceptor("photo", { limits: { fileSize: 2 * 1024 * 1024 } }))
   uploadProfilePhoto(@CurrentUser() user: CurrentUserPayload, @UploadedFile() file?: Express.Multer.File) {
     return this.freelancerProfileService.uploadProfilePhoto(user.userId, file);
   }

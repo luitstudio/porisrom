@@ -26,6 +26,7 @@ type AvatarSelectorProps = {
   previewUrl?: string | null;
   onAvatarChange?: (avatarId: string) => void;
   onPhotoChange?: (file: File | null) => void;
+  placeholderIcon?: "user" | "image";
 };
 
 export function AvatarSelector({
@@ -34,6 +35,7 @@ export function AvatarSelector({
   previewUrl = null,
   onAvatarChange,
   onPhotoChange,
+  placeholderIcon = "user",
 }: AvatarSelectorProps) {
   const [selectedAvatar, setSelectedAvatar] = React.useState("classic");
   const [isDragging, setIsDragging] = React.useState(false);
@@ -143,7 +145,7 @@ export function AvatarSelector({
             style={{ backgroundImage: `url("${photoPreviewUrl}")` }}
           />
         ) : (
-          <SelectedIcon className="size-9" aria-hidden="true" />
+          placeholderIcon === "image" ? <ImagePlus className="size-9" aria-hidden="true" /> : <SelectedIcon className="size-9" aria-hidden="true" />
         )}
         <span className="absolute bottom-1 right-1 flex size-7 items-center justify-center rounded-full bg-primary text-primary-foreground shadow-sm">
           <ImagePlus className="size-3.5" aria-hidden="true" />
@@ -179,7 +181,7 @@ export function AvatarSelector({
         )}
       </div>
 
-      <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label={label}>
+      {onAvatarChange && <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label={label}>
         {AVATARS.map(({ id, label: avatarLabel, Icon, className }) => (
           <button
             key={id}
@@ -197,7 +199,7 @@ export function AvatarSelector({
             <Icon className="size-5" aria-hidden="true" />
           </button>
         ))}
-      </div>
+      </div>}
 
       {error ? (
         <p className="text-center text-xs text-destructive">{error}</p>

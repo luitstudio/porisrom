@@ -1,9 +1,6 @@
-import { Controller, Get, Optional, ServiceUnavailableException, UseGuards } from "@nestjs/common";
+import { Controller, Get, Optional, ServiceUnavailableException } from "@nestjs/common";
 import { RealtimeClusterService } from "../realtime/realtime-cluster.service";
 
-import { Roles } from "../auth/decorators/roles.decorator";
-import { JwtAuthGuard } from "../auth/guards/jwt-auth.guard";
-import { RolesGuard } from "../auth/guards/roles.guard";
 import { PrismaService } from "../prisma/prisma.service";
 
 @Controller("health")
@@ -24,13 +21,5 @@ export class HealthController {
     } catch {
       throw new ServiceUnavailableException({ status: "not_ready" });
     }
-  }
-
-  // Dummy route to prove the role guard works end-to-end; remove once a real admin module exists.
-  @Get("admin-only")
-  @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles("admin")
-  adminOnly() {
-    return { status: "ok", message: "You are an admin" };
   }
 }

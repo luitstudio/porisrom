@@ -8,6 +8,9 @@ import { ArrowLeft, ArrowRight, CheckCircle2, Loader2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
   completeOnboardingAction,
+  saveFreelancerDraftAction,
+  finishFreelancerOnboardingAction,
+  savePortfolioLinksAction,
   uploadCompanyDocumentsAction,
   uploadCompanyLogoAction,
   uploadFreelancerProfilePhotoAction,
@@ -46,16 +49,16 @@ const STEPS: Record<OnboardingRole, Step[]> = {
 
 const STEP_TITLES: Record<string, { title: string; description: string }> = {
   profile: {
-    title: "Create your profile",
-    description: "This is what clients and freelancers will see first.",
+    title: "Profile Setup",
+    description: "Tell us about yourself, your skills and background.",
   },
   portfolio: {
-    title: "Portfolio management",
-    description: "Show off your best work — first impressions matter.",
+    title: "Portfolio Setup",
+    description: "Showcase your best work to help clients understand your style and expertise.",
   },
   terms: {
-    title: "Terms & review",
-    description: "Double-check everything before you go live.",
+    title: "Terms & Review",
+    description: "Review your details, agree to the terms and complete your onboarding.",
   },
 };
 
@@ -95,15 +98,16 @@ export function OnboardingWizard({
   const [pending, setPending] = React.useState(false);
   const [completed, setCompleted] = React.useState(false);
   const [actionError, setActionError] = React.useState<string | null>(null);
+  const [saved, setSaved] = React.useState(false);
   const [identityDocumentStatus, setIdentityDocumentStatus] = React.useState<IdentityReviewStatus>(draft?.identityDocumentReview?.status ?? "not_submitted");
 
-  const [freelancerProfile, setFreelancerProfile] = React.useState({ ...EMPTY_FREELANCER_PROFILE, name: session?.user.name ?? "", about: draft?.bio ?? "",
+  const [freelancerProfile, setFreelancerProfile] = React.useState({ ...EMPTY_FREELANCER_PROFILE, name: draft?.user?.name ?? session?.user.name ?? "", phone: draft?.user?.phone ?? "", profilePhotoUrl: draft?.profilePhotoUrl ?? null, about: draft?.bio ?? "",
     address: draft?.address ?? "", state: draft?.state ?? "Assam", district: draft?.district ?? "",
     language: draft?.languages?.[0] ?? "", experience: draft?.experienceLevel ?? "",
-    professions: draft?.categories?.map((r) => r.category) ?? [] });
-  const [customerProfile, setCustomerProfile] = React.useState({ ...EMPTY_CUSTOMER_PROFILE, companyName: draft?.companyName ?? "", about: draft?.about ?? "",
+    professions: [...(draft?.categories?.map((r) => r.category) ?? []), ...(draft?.customProfessions?.map(item => ({ id: `custom:${item.name.toLocaleLowerCase()}`, name: item.name })) ?? [])] });
+  const [customerProfile, setCustomerProfile] = React.useState({ ...EMPTY_CUSTOMER_PROFILE, companyName: draft?.companyName ?? "", phone: draft?.user?.phone ?? "", about: draft?.about ?? "",
     address: draft?.address ?? "", state: draft?.state ?? "Assam", categories: draft?.categories?.map((r) => r.category) ?? [] });
-  const [portfolio, setPortfolio] = React.useState({ ...EMPTY_PORTFOLIO, links: draft?.portfolioItems?.length ? draft.portfolioItems.map((r) => r.url) : [""], skills: draft?.skills?.map((r) => r.skill) ?? [] });
+  const [portfolio, setPortfolio] = React.useState(() => { const links = draft?.portfolioItems?.filter(item => item.type === "link").map(item => item.url) ?? []; return { ...EMPTY_PORTFOLIO, links: links.length ? links : [""], skills: [...(draft?.skills?.map((r) => r.skill) ?? []), ...(draft?.customSkills?.map(skill => ({ id: `custom:${skill.name.toLocaleLowerCase()}`, name: skill.name })) ?? [])] }; });
   const [accepted, setAccepted] = React.useState(false);
 
   const steps = role ? STEPS[role] : [];
@@ -124,18 +128,23 @@ export function OnboardingWizard({
         role,
         role === "freelancer"
           ? {
+              name: freelancerProfile.name,
+              phone: freelancerProfile.phone,
               about: freelancerProfile.about,
               address: freelancerProfile.address,
               state: freelancerProfile.state,
               district: freelancerProfile.district,
               language: freelancerProfile.language,
               experience: freelancerProfile.experience,
-              categoryIds: freelancerProfile.professions.map((category) => category.id),
-              skillIds: portfolio.skills.map((skill) => skill.id),
+              categoryIds: freelancerProfile.professions.filter(item => !item.id.startsWith("custom:")).map((category) => category.id),
+              customProfessionNames: freelancerProfile.professions.filter(item => item.id.startsWith("custom:")).map(item => item.name),
+              skillIds: portfolio.skills.filter(skill => !skill.id.startsWith("custom:")).map((skill) => skill.id),
+              customSkillNames: portfolio.skills.filter(skill => skill.id.startsWith("custom:")).map(skill => skill.name),
               links: portfolio.links,
             }
           : {
               companyName: customerProfile.companyName,
+              phone: customerProfile.phone,
               about: customerProfile.about,
               address: customerProfile.address,
               state: customerProfile.state,
@@ -196,6 +205,10 @@ export function OnboardingWizard({
         }
       }
 
+      if (role === "freelancer") {
+        const finish = await finishFreelancerOnboardingAction();
+        if ("error" in finish) { setPending(false); setActionError(finish.error); return; }
+      }
       if (role === "client") setCustomerProfile((prev) => ({ ...prev, certificateFiles: [], aadhaarFiles: [] }));
       await update({ isOnboarded: true });
       setCompleted(true);
@@ -206,11 +219,30 @@ export function OnboardingWizard({
     }
   }
 
-  function handleContinue() {
+  async function saveProfileDraft() {
+    setPending(true); setActionError(null); setSaved(false);
+    try {
+      const result = await saveFreelancerDraftAction({ name: freelancerProfile.name, phone: freelancerProfile.phone, about: freelancerProfile.about, address: freelancerProfile.address, state: freelancerProfile.state, district: freelancerProfile.district, language: freelancerProfile.language, experience: freelancerProfile.experience, categoryIds: freelancerProfile.professions.filter(item => !item.id.startsWith("custom:")).map(category => category.id), customProfessionNames: freelancerProfile.professions.filter(item => item.id.startsWith("custom:")).map(item => item.name), skillIds: portfolio.skills.filter(skill => !skill.id.startsWith("custom:")).map(skill => skill.id), customSkillNames: portfolio.skills.filter(skill => skill.id.startsWith("custom:")).map(skill => skill.name) });
+      if ("error" in result) { setActionError(result.error); return false; }
+      if (freelancerProfile.profilePhotoFile) { const data = new FormData(); data.set("photo", freelancerProfile.profilePhotoFile); const photo = await uploadFreelancerProfilePhotoAction(data); if ("error" in photo) { setActionError(photo.error); return false; } setFreelancerProfile(prev => ({ ...prev, profilePhotoFile: null, profilePhotoUrl: photo.profilePhotoUrl })); }
+      if (freelancerProfile.aadhaarFiles[0]) { const data = new FormData(); data.set("document", freelancerProfile.aadhaarFiles[0]); const doc = await uploadIdentityDocumentAction(data); if ("error" in doc) { setActionError(doc.error); return false; } setIdentityDocumentStatus(doc.status); setFreelancerProfile(prev => ({ ...prev, aadhaarFiles: [] })); }
+      setSaved(true); return true;
+    } catch { setActionError("Could not save your profile. Please try again."); return false; }
+    finally { setPending(false); }
+  }
+
+  async function handleContinue() {
     if (pending || !canContinue) return;
     if (isLastStep) {
       void handleFinish();
       return;
+    }
+    if (role === "freelancer" && currentStep.id === "profile" && !await saveProfileDraft()) return;
+    if (role === "freelancer" && currentStep.id === "portfolio") {
+      setPending(true); setActionError(null);
+      try { const result = await savePortfolioLinksAction(portfolio.links); if ("error" in result) { setActionError(result.error); return; } }
+      catch { setActionError("Could not save your portfolio links. Please try again."); return; }
+      finally { setPending(false); }
     }
     setStepIndex((i) => Math.min(i + 1, steps.length - 1));
   }
@@ -269,6 +301,9 @@ export function OnboardingWizard({
                 onChange={setFreelancerProfile}
                 onValidityChange={(valid) => setStepValid(step.id, valid)}
                 categories={freelancerCategories}
+                skills={freelancerSkills}
+                selectedSkills={portfolio.skills}
+                onSkillsChange={(skills) => setPortfolio(previous => ({ ...previous, skills }))}
                 identityDocumentStatus={identityDocumentStatus}
               />
             )}
@@ -294,6 +329,10 @@ export function OnboardingWizard({
                 freelancerProfile={freelancerProfile}
                 customerProfile={customerProfile}
                 portfolio={portfolio}
+                email={session?.user.email ?? ""}
+                identityDocumentStatus={identityDocumentStatus}
+                onEditProfile={() => setStepIndex(0)}
+                onEditPortfolio={() => setStepIndex(1)}
                 accepted={accepted}
                 onAcceptedChange={setAccepted}
                 onValidityChange={(valid) => setStepValid(step.id, valid)}
@@ -314,6 +353,8 @@ export function OnboardingWizard({
           </Alert>
         )}
 
+        {saved && currentStep.id === "profile" && <p className="text-sm text-muted-foreground" role="status">Profile draft saved.</p>}
+
         {completed && (
           <Alert aria-live="polite">
             <CheckCircle2 className="size-4 text-primary" />
@@ -321,12 +362,14 @@ export function OnboardingWizard({
           </Alert>
         )}
 
-        <div className="grid grid-cols-2 items-center gap-3 border-t border-border pt-5 sm:pt-6">
+        <div className="sticky bottom-0 z-10 grid grid-cols-2 items-center gap-3 border-t border-border bg-background py-4">
           {stepIndex > 0 ? (
             <Button className="min-h-11 justify-self-start px-4" variant="ghost" onClick={handleBack} disabled={pending}>
               <ArrowLeft className="size-4" />
               Back
             </Button>
+          ) : role === "freelancer" ? (
+            <Button className="min-h-11 justify-self-start px-4" variant="outline" onClick={() => void saveProfileDraft()} disabled={pending}>Save draft</Button>
           ) : (
             <span />
           )}
@@ -339,7 +382,7 @@ export function OnboardingWizard({
               </>
             ) : (
               <>
-                {isLastStep ? "Finish setup" : "Continue"}
+                {isLastStep ? "Complete onboarding" : "Save and continue"}
                 <ArrowRight className="size-4" />
               </>
             )}

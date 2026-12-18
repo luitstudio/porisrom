@@ -1,0 +1,122 @@
+# PROPOSED Caddy configuration, REFERENCE ONLY. It must NOT replace the live backup-coordinator.caddy,
+# public-domains.caddy or staging.caddy (which carry the mTLS boundary); compare and merge by hand after a read-only
+# inspection of those files (docs/deploy/CADDY-AND-TRUST-PROXY.md). Nothing here has been applied; the existing server configuration was not read or
+# modified. Merge it by hand into the existing Caddyfile after comparing, then `caddy validate` and `caddy reload`.
+# See docs/deploy/CADDY-AND-TRUST-PROXY.md for the topology reasoning and the trusted-proxy blocker.
+#
+# Topology assumed (verify on the VPS before applying):
+#   internet -> Caddy on the host (:80/:443) -> 127.0.0.1:<published ports>   (no CDN in front, single hop)
+#   production: marketplace 3000, admin 3001, API 4000      staging: marketplace 3300, admin 3301, API 4400
+# PostgreSQL, admission and the workers have no published port and are never routed here.
+
+(security_headers) {
+	header {
+		# HSTS: short max-age first; raise after the three production hostnames have served HTTPS cleanly.
+		# No `preload` until the domains are final.
+		Strict-Transport-Security "max-age=300"
+		# The applications already set nosniff / X-Frame-Options / Referrer-Policy / Permissions-Policy; Caddy only
+		# adds what the apps deliberately defer. CSP is NOT set here: roll it out as Report-Only on staging first.
+		-Server
+		defer
+	}
+}
+
+# Caddy replaces X-Forwarded-For/Proto/Host with the real peer for untrusted clients (default when no
+# `trusted_proxies` is configured). Do NOT add `trusted_proxies` unless a CDN is put in front.
+(upstream_headers) {
+	header_up X-Forwarded-For {remote_host}
+	header_up X-Real-IP {remote_host}
+}
+
+# ---- production -------------------------------------------------------------------------------------------
+app.porisrom.com {
+	import security_headers
+	encode zstd gzip
+	# Browser uploads hit Next.js server actions first (bodySizeLimit 8mb); same derivation as the API below.
+	request_body {
+		max_size 10MiB
+	}
+	reverse_proxy 127.0.0.1:3000 {
+		import upstream_headers
+		health_uri /auth/login
+		health_interval 30s
+	}
+}
+
+admin.porisrom.com {
+	import security_headers
+	encode zstd gzip
+	header X-Robots-Tag "noindex, nofollow"
+	reverse_proxy 127.0.0.1:3001 {
+		import upstream_headers
+		health_uri /login
+		health_interval 30s
+	}
+}
+
+api.porisrom.com {
+	import security_headers
+	# Uploads reach the API from the marketplace's Next.js server actions (server-side fetch to BACKEND_URL, which is
+	# this public origin), whose own ceiling is serverActions.bodySizeLimit "8mb" (apps/frontend/next.config.ts).
+	# 10MiB (binary, not 10MB) sits above that ceiling plus multipart framing so Caddy never rejects what Next
+	# accepts; multer (<= 5 MiB of documents, 2 MiB photos) remains the effective limit.
+	request_body {
+		max_size 10MiB
+	}
+	# Backup-coordinator mTLS route: deliberately absent. It requires its own verified-client-certificate site or
+	# matcher that strips and re-injects X-Porisrom-Mtls-* (docs/BACKUP-COORDINATOR-MTLS-BOUNDARY.md). Until that is
+	# reviewed, block the prefix at the edge.
+	@internal path /internal/*
+	respond @internal 404
+	# Socket.IO: WebSocket upgrade works through reverse_proxy without extra configuration; long-lived connections
+	# need no read timeout. Keep flush_interval -1 so polling fallbacks stream promptly.
+	reverse_proxy 127.0.0.1:4000 {
+		import upstream_headers
+		flush_interval -1
+		health_uri /health/ready
+		health_interval 30s
+	}
+}
+
+# ---- staging (on demand; closed to the public) -----------------------------------------------------------
+# Only the operator addresses below (and the server itself, for the deploy smoke test through the edge) may reach
+# staging. A static allowlist is used instead of basic auth because the API and the apps use the Authorization
+# header themselves. Replace the placeholder with the real operator addresses.
+(staging_only) {
+	@denied not remote_ip 127.0.0.1 ::1 203.0.113.10
+	respond @denied 403
+	header X-Robots-Tag "noindex, nofollow"
+}
+
+staging.porisrom.com {
+	import staging_only
+	import security_headers
+	request_body {
+		max_size 10MiB
+	}
+	reverse_proxy 127.0.0.1:3300 {
+		import upstream_headers
+	}
+}
+
+admin-staging.porisrom.com {
+	import staging_only
+	import security_headers
+	reverse_proxy 127.0.0.1:3301 {
+		import upstream_headers
+	}
+}
+
+api-staging.porisrom.com {
+	import staging_only
+	import security_headers
+	request_body {
+		max_size 10MiB
+	}
+	@internal path /internal/*
+	respond @internal 404
+	reverse_proxy 127.0.0.1:4400 {
+		import upstream_headers
+		flush_interval -1
+	}
+}

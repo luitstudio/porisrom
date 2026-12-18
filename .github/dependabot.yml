@@ -1,0 +1,44 @@
+version: 2
+
+# Version updates only open pull requests. Nothing here (or elsewhere in the repository) auto-merges:
+# every update is reviewed by a person and must pass the full "CI result" gate first.
+updates:
+  # pnpm workspace. Dependabot reads pnpm-lock.yaml for the npm ecosystem; the root plus each app and
+  # package manifest is covered.
+  - package-ecosystem: npm
+    directories:
+      - "/"
+      - "/apps/*"
+      - "/packages/*"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(deps)"
+      prefix-development: "chore(deps-dev)"
+    groups:
+      production-minor-and-patch:
+        dependency-type: production
+        update-types: [minor, patch]
+      development-minor-and-patch:
+        dependency-type: development
+        update-types: [minor, patch]
+    ignore:
+      # Deliberately frozen until their own reviewed upgrade phase. Remove these entries to unfreeze.
+      - dependency-name: "prisma"
+      - dependency-name: "@prisma/*"
+      - dependency-name: "vitest"
+      - dependency-name: "@vitest/*"
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(ci)"
+    groups:
+      github-actions:
+        patterns: ["*"]

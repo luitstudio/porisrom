@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 
 import { auth } from "@/auth";
 import { OnboardingWizard } from "@/components/onboarding/onboarding-wizard";
+import { ClientOnboarding } from "@/components/onboarding/client-onboarding";
 import { backendFetch, BackendApiError } from "@/lib/backend-api";
 import type { TaxonomyItem, OnboardingDraft } from "@/lib/onboarding-types";
 
@@ -25,6 +26,9 @@ export default async function OnboardingPage() {
   if (session?.accessToken && ["client", "freelancer"].includes(session.user.role ?? "")) {
     try { draft = await backendFetch<OnboardingDraft>(session.user.role === "client" ? "/companies/me" : "/freelancers/me", { accessToken: session.accessToken }); }
     catch (error) { if (!(error instanceof BackendApiError && error.status === 404)) throw error; }
+  }
+  if (process.env.PORISROM_CLIENT_ONBOARDING_V4 === "true" && session?.user.role === "client") {
+    return <ClientOnboarding draft={draft} email={session.user.email ?? ""} name={session.user.name ?? ""} />;
   }
   return (
     <OnboardingWizard

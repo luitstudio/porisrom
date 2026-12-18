@@ -18,7 +18,7 @@ function transactionalPrisma<T extends object>(tx: T) {
 }
 
 describe("transaction regressions", () => {
-  it("uses one transaction client for freelancer onboarding writes", async () => {
+  it("uses one transaction client for freelancer profile edits after onboarding", async () => {
     const tx = {
       ...activeMarketplaceFixture(),
       freelancerProfile: {
@@ -29,7 +29,7 @@ describe("transaction regressions", () => {
       skill: { count: vi.fn().mockResolvedValue(1) },
       freelancerCategory: { deleteMany: vi.fn(), createMany: vi.fn() },
       freelancerSkill: { deleteMany: vi.fn(), createMany: vi.fn() },
-      user: { update: vi.fn() },
+      user: { findUnique: vi.fn().mockResolvedValue({ isOnboarded: true }), update: vi.fn() },
     };
     const prisma = transactionalPrisma(tx);
     const service = new FreelancerProfileService(prisma, profilePhotos as never);
@@ -45,10 +45,7 @@ describe("transaction regressions", () => {
     expect(tx.freelancerCategory.createMany).toHaveBeenCalledOnce();
     expect(tx.freelancerSkill.deleteMany).toHaveBeenCalledOnce();
     expect(tx.freelancerSkill.createMany).toHaveBeenCalledOnce();
-    expect(tx.user.update).toHaveBeenCalledWith({
-      where: { id: "user-1" },
-      data: { isOnboarded: true, profileCompleteness: 100 },
-    });
+    expect(tx.user.update).not.toHaveBeenCalled();
   });
 
   it("uses one transaction client for company onboarding writes", async () => {
@@ -60,7 +57,7 @@ describe("transaction regressions", () => {
       },
       category: { count: vi.fn().mockResolvedValue(1) },
       companyCategory: { deleteMany: vi.fn(), createMany: vi.fn() },
-      user: { update: vi.fn() },
+      user: { findUnique: vi.fn().mockResolvedValue({ isOnboarded: true, phone: "+919876543210" }), update: vi.fn() },
     };
     const prisma = transactionalPrisma(tx);
     const service = new CompanyProfileService(prisma, profilePhotos as never);

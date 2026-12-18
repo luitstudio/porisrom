@@ -15,8 +15,13 @@ x-api-environment: &api-environment
   SOCKET_ADAPTER: ${SOCKET_ADAPTER:-postgres}
   SOCKET_CHANNEL_PREFIX: ${SOCKET_CHANNEL_PREFIX:?Supply a production-specific realtime channel prefix}
   REALTIME_EXPECTED_INSTANCES: ${REALTIME_EXPECTED_INSTANCES:-1}
+  # Express trust-proxy for request.ip (auth rate limits). Stays 'disabled' until the Caddy/Docker hop topology is verified
+  # on staging (docs/deploy/CADDY-AND-TRUST-PROXY.md); then an exact peer/CIDR list such as the Docker bridge gateway.
+  TRUSTED_PROXY: ${TRUSTED_PROXY:-disabled}
   BACKUP_COORDINATOR_TRUSTED_PROXY_IPS: ${BACKUP_COORDINATOR_TRUSTED_PROXY_IPS:?Supply the private mTLS proxy IP allowlist}
   BACKUP_COORDINATOR_MTLS_PROXY_TOKEN: ${BACKUP_COORDINATOR_MTLS_PROXY_TOKEN:?Supply the private mTLS proxy assertion token}
+  BACKUP_SCHEDULER_ENABLED: ${BACKUP_SCHEDULER_ENABLED:-false}
+  BACKUP_SCHEDULER_COORDINATOR_PRINCIPAL_ID: ${BACKUP_SCHEDULER_COORDINATOR_PRINCIPAL_ID:-}
   KYC_LOCAL_FALLBACK_ENABLED: "false"
   PROFILE_PHOTO_UPLOAD_DIR: /app/runtime/public
   PRIVATE_DOCUMENT_UPLOAD_DIR: /app/runtime/private
@@ -163,6 +168,12 @@ services:
     volumes:
       - production_public_assets:/artifacts/public:ro
       - production_private_documents:/artifacts/private:ro
+      - type: bind
+        source: ${PORISROM_BACKUP_CANDIDATE_ROOT:?Supply the root-owned verifier candidate inbox path}
+        target: /artifacts/private/backup-candidates
+        read_only: true
+        bind:
+          create_host_path: false
     secrets:
       - source: verifier_tls_key
         target: verifier_tls_key
@@ -209,7 +220,7 @@ services:
     init: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    mem_limit: 128m
+    mem_limit: 192m
     cpus: 0.25
     pids_limit: 64
 

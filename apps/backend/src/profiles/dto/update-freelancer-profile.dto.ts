@@ -1,6 +1,16 @@
-import { IsArray, IsOptional, IsString, MaxLength } from "class-validator";
+import { ArrayMaxSize, IsArray, IsOptional, IsString, MaxLength } from "class-validator";
 
 export class UpdateFreelancerProfileDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  name?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(32)
+  phone?: string;
+
   @IsOptional()
   @IsString()
   @MaxLength(2000)
@@ -36,4 +46,16 @@ export class UpdateFreelancerProfileDto {
   @IsArray()
   @IsString({ each: true })
   skillIds?: string[];
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(30)
+  @IsString({ each: true })
+  @MaxLength(60, { each: true })
+  customSkillNames?: string[];
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(20)
+  @IsString({ each: true })
+  @MaxLength(60, { each: true })
+  customProfessionNames?: string[];
 }

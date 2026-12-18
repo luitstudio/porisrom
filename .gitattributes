@@ -1,0 +1,4 @@
+# Server-side scripts run on Linux as root and are hash-compared; they must never contain CRLF.
+deploy/server/* text eol=lf
+deploy/caddy/* text eol=lf
+deploy/backup/*.sh text eol=lf

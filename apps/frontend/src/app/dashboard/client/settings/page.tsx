@@ -3,7 +3,6 @@ import { redirect } from "next/navigation";
 
 import { auth } from "@/auth";
 import { CompanyProfileForm } from "@/components/dashboard/company-profile-form";
-import { GoogleLinkSettingsCard } from "@/components/auth/google-link-settings-card";
 import { backendFetch } from "@/lib/backend-api";
 import type { TaxonomyItem } from "@/lib/onboarding-types";
 
@@ -11,6 +10,13 @@ export const metadata: Metadata = { title: "Company profile settings — Porisro
 
 export type CompanyOwnerProfile = {
   id: string;
+  clientType?: "company" | "individual" | null;
+  businessCategory?: string | null;
+  hiringPurpose?: string | null;
+  contactPerson?: string | null;
+  websiteUrl?: string | null;
+  district?: string | null;
+  user?: { name: string; phone?: string | null };
   companyName: string;
   logoUrl: string | null;
   about: string | null;
@@ -55,5 +61,5 @@ export default async function CompanySettingsPage({ searchParams }: { searchPara
     );
   }
 
-  return <><CompanyProfileForm profile={data.profile} categories={data.categories} /><div className="mx-auto max-w-5xl px-4 pb-8 sm:px-6 lg:px-8"><GoogleLinkSettingsCard result={googleLink} /></div></>;
+  return <CompanyProfileForm profile={data.profile} categories={data.categories} email={session.user.email ?? ""} googleLinkResult={googleLink} />;
 }

@@ -26,7 +26,7 @@ export function BroadcastForm() {
         type="submit"
         disabled={isPending}
         className="self-start rounded-md px-3 py-2 text-sm font-medium text-white disabled:opacity-60"
-        style={{ background: "var(--primary)" }}
+        style={{ background: "var(--primary)", color: "var(--background)" }}
       >
         {isPending ? "Sending..." : "Broadcast to all users"}
       </button>

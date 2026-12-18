@@ -1,9 +1,78 @@
 name: Release verification
-on: [push, pull_request, workflow_dispatch]
+
+# Trigger strategy
+#   pull_request      EVERY pull request runs the full pipeline against GitHub's proposed merge result
+#                     (refs/pull/N/merge). PR runs are never skipped.
+#   push              main, release/**, feature/**, hotfix/** (tag pushes never run this workflow).
+#                     To avoid verifying the same change twice, a push to a branch other than
+#                     main/release/** is deferred when an OPEN pull request exists for that branch
+#                     (the PR run is authoritative). If that lookup fails for any reason the push run
+#                     proceeds. Deferred runs skip every job including "CI result", so a deferral can
+#                     never show up as a passing aggregate.
+#   workflow_dispatch manual run of the full pipeline on the selected ref.
+on:
+  push:
+    branches: [main, "release/**", "feature/**", "hotfix/**"]
+  pull_request:
+  workflow_dispatch:
+
 permissions:
   contents: read
+
+# One run per branch/PR. Superseded runs are cancelled, except on main and release/** where every
+# commit keeps a complete result. Manual runs use their own group so they never cancel a push run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && 'manual-' || '' }}${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/') }}
+
 jobs:
+  plan:
+    name: CI plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read # only to look up whether an open PR already covers a pushed branch
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - name: Decide whether this event needs its own run
+        id: decide
+        env:
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          REF_NAME: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=true
+          if [ "$EVENT" = "push" ]; then
+            case "$REF_NAME" in
+              main|release/*) ;;
+              *)
+                if open="$(gh api -X GET "repos/$REPO/pulls" -f state=open -f head="$OWNER:$REF_NAME" --jq length)" && [ "${open:-}" -gt 0 ] 2>/dev/null; then
+                  run=false
+                fi
+                ;;
+            esac
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          if [ "$run" = "false" ]; then
+            echo "Push run deferred: an open pull request for \`$REF_NAME\` validates the merge result. No CI jobs ran here, and \"CI result\" is deliberately skipped, not passed." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: steps.decide.outputs.run == 'true'
+        with:
+          persist-credentials: false
+      - name: Workflow policy and CI helper self-tests
+        if: steps.decide.outputs.run == 'true'
+        run: |
+          node scripts/ci/check-workflow-policy.mjs
+          node --test scripts/ci/*.test.mjs
+
   verify:
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     services:
@@ -22,17 +91,23 @@ jobs:
       NODE_ENV: test
       DATABASE_URL: postgresql://porisrom_ci:isolated-ci-fixture-only@127.0.0.1:5432/porisrom_ci_test
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
         with:
           version: 9.0.0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24.11.0
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # The 23-step release gate, unchanged.
       - run: node scripts/verify-release.mjs
-      - uses: actions/upload-artifact@v4
+      - name: Release verification and migration summary
+        if: ${{ !cancelled() }}
+        run: node scripts/ci/release-summary.mjs --expect-steps 23
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: sanitized-release-verification
@@ -41,25 +116,240 @@ jobs:
             tmp/backend-tests.json
           if-no-files-found: warn
           retention-days: 7
+
   images:
     name: Image build (${{ matrix.target }})
-    needs: verify
+    needs: [plan, verify]
+    if: needs.plan.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        target: [backend, frontend, admin, migrate]
+        target: [backend, frontend, admin, migrate, admission, verifier, finalizer]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
       - name: Build without pushing (synthetic public origins only)
-        run: >-
-          docker build --target ${{ matrix.target }}
-          --build-arg BACKEND_URL=https://api.example.test
-          --build-arg NEXT_PUBLIC_BACKEND_URL=https://api.example.test
-          --tag porisrom-ci:${{ matrix.target }} .
-      - name: Verify non-root application image configuration
-        if: matrix.target != 'migrate'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        env:
+          DOCKER_BUILD_SUMMARY: "false"
+          DOCKER_BUILD_RECORD_UPLOAD: "false"
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          push: false
+          load: true
+          provenance: false
+          tags: porisrom-ci:${{ matrix.target }}
+          build-args: |
+            BACKEND_URL=https://api.example.test
+            NEXT_PUBLIC_BACKEND_URL=https://api.example.test
+          # Per-target GitHub Actions cache. Layer blobs are content-addressed, so the shared
+          # dependency layers are stored once across scopes.
+          cache-from: type=gha,scope=image-${{ matrix.target }}
+          cache-to: type=gha,scope=image-${{ matrix.target }},mode=max
+      - name: Verify non-root image configuration
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          test "$(docker image inspect --format '{{.Config.User}}' porisrom-ci:${{ matrix.target }})" = node
-          docker image inspect --format '{{json .Config.Cmd}}' porisrom-ci:${{ matrix.target }}
+          image="porisrom-ci:${TARGET}"
+          configured="$(docker image inspect --format '{{.Config.User}}' "$image")"
+          test "$configured" = node || { echo "::error title=${TARGET}::image Config.User is '${configured}', expected 'node'"; exit 1; }
+          uid="$(docker run --rm --entrypoint id "$image" -u)"
+          test "$uid" != 0 || { echo "::error title=${TARGET}::image runs as uid 0"; exit 1; }
+          cmd="$(docker image inspect --format '{{json .Config.Cmd}}' "$image")"
+          entrypoint="$(docker image inspect --format '{{json .Config.Entrypoint}}' "$image")"
+          size="$(docker image inspect --format '{{.Size}}' "$image")"
+          {
+            echo "### Image \`${TARGET}\`"
+            echo ""
+            echo "| Check | Result |"
+            echo "|---|---|"
+            echo "| Built (not pushed) | yes |"
+            echo "| Configured user | \`${configured}\` |"
+            echo "| Runtime uid | \`${uid}\` |"
+            echo "| Entrypoint | \`${entrypoint}\` |"
+            echo "| Cmd | \`${cmd}\` |"
+            echo "| Size | $((size / 1024 / 1024)) MiB |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  storage-maintenance-integration:
+    name: Storage maintenance integration
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+        with:
+          version: 9.0.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24.11.0
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Build workspace prerequisites
+        env:
+          # Placeholder for Prisma tooling only; nothing connects with it. It is NOT inherited by
+          # the harness step, which refuses any inherited DATABASE_URL.
+          DATABASE_URL: postgresql://placeholder:placeholder@127.0.0.1:1/porisrom_build_only_test
+        run: |
+          pnpm --filter @porisrom/shared-types build
+          pnpm --filter @porisrom/database build
+      # The existing harness provisions its own random-named PostgreSQL 18.2 container, volume,
+      # loopback port, database and password, applies every migration, and tears everything down.
+      - name: Run storage-maintenance PostgreSQL harness
+        id: harness
+        run: |
+          # Without pipefail, `| tee` would hide a failing harness behind tee's exit status.
+          set -o pipefail
+          mkdir -p tmp/ci
+          node scripts/run-storage-maintenance-postgres-it.mjs 2>&1 | tee tmp/ci/storage-maintenance.log
+      - name: Assert the storage suite ran (minimum 29 tests, zero failed, skipped or todo)
+        if: ${{ !cancelled() && steps.harness.outcome != 'skipped' }}
+        run: node scripts/ci/assert-vitest-summary.mjs --log tmp/ci/storage-maintenance.log --label "Storage maintenance integration" --min 29 --suite test/storage-maintenance-postgres.spec.ts
+
+  backup-verifier-security-integration:
+    name: Backup verifier security integration
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # Fresh loopback port for the disposable PostgreSQL 16 harness database (the harness rejects 55439).
+      # The harness validates Vitest's summary with a plain-text regex (/Test Files\s+\d+ passed/). Vitest
+      # colours its output on CI runners, which inserts ANSI codes inside that text. NO_COLOR keeps the
+      # output plain; it overrides FORCE_COLOR in Vitest's colour library. Nothing is relaxed: the harness
+      # regex and the CI assertion are unchanged.
+      NO_COLOR: "1"
+      PORISROM_VERIFIER_TEST_PORT: "55701"
+      PORISROM_EXECUTE_VERIFIER_SECURITY_HARNESS: "yes"
+      # Synthetic, public fixture credentials. Each security boundary keeps its own database role
+      # and credential; these exact values are validated by the harness and defined in
+      # deploy/backup-verifier-security-test.compose.yml and deploy/backup-verifier-security-provision.sql.
+      PORISROM_VERIFIER_TEST_DATABASE_URL: postgresql://verifier_test_owner:verifier_test_owner_only@127.0.0.1:55701/porisrom_verifier_security_test
+      PORISROM_VERIFIER_TEST_COORDINATOR_URL: postgresql://verifier_test_coordinator:verifier_test_coordinator_only@127.0.0.1:55701/porisrom_verifier_security_test
+      PORISROM_VERIFIER_TEST_FINALIZER_URL: postgresql://verifier_test_finalizer:verifier_test_finalizer_only@127.0.0.1:55701/porisrom_verifier_security_test
+      PORISROM_VERIFIER_TEST_ARTIFACT_URL: postgresql://verifier_test_artifact:verifier_test_artifact_only@127.0.0.1:55701/porisrom_verifier_security_test
+      PORISROM_VERIFIER_TEST_ADMISSION_URL: postgresql://verifier_test_admission:verifier_test_admission_only@127.0.0.1:55701/porisrom_verifier_security_test
+      PORISROM_VERIFIER_TEST_RESTORE_URL: postgresql://verifier_test_restore:verifier_test_restore_only@127.0.0.1:55701/porisrom_verifier_security_test
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+        with:
+          version: 9.0.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24.11.0
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Build workspace prerequisites
+        env:
+          DATABASE_URL: postgresql://placeholder:placeholder@127.0.0.1:1/porisrom_build_only_test
+        run: |
+          pnpm --filter @porisrom/shared-types build
+          pnpm --filter @porisrom/database build
+      # The harness was authored on Windows and invokes `pnpm.cmd` directly. Provide a PATH shim that
+      # forwards to the real pnpm so the reviewed harness (and its source-level safety assertions)
+      # run byte-for-byte unchanged on Linux.
+      - name: Provide pnpm.cmd shim for the unchanged harness
+        run: |
+          mkdir -p "$RUNNER_TEMP/shim"
+          printf '#!/usr/bin/env bash\nexec pnpm "$@"\n' > "$RUNNER_TEMP/shim/pnpm.cmd"
+          chmod +x "$RUNNER_TEMP/shim/pnpm.cmd"
+          echo "$RUNNER_TEMP/shim" >> "$GITHUB_PATH"
+      - name: Run backup-verifier security PostgreSQL harness
+        id: harness
+        run: |
+          # Without pipefail, `| tee` would hide a failing harness behind tee's exit status.
+          set -o pipefail
+          mkdir -p tmp/ci
+          node scripts/run-backup-verifier-security-harness.mjs 2>&1 | tee tmp/ci/backup-verifier-security.log
+      - name: Assert the verifier-security suite ran (minimum 16 tests, zero failed, skipped or todo)
+        if: ${{ !cancelled() && steps.harness.outcome != 'skipped' }}
+        run: node scripts/ci/assert-vitest-summary.mjs --log tmp/ci/backup-verifier-security.log --label "Backup verifier security integration" --min 16 --suite test/backup-verifier-postgres.spec.ts
+      - name: Disposable containers (diagnostics on failure)
+        if: failure()
+        run: docker ps -a --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
+
+  dependency-security:
+    name: Dependency security (production gate)
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+        with:
+          version: 9.0.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24.11.0
+      # Audits the lockfile; no install is needed. Gate: production audit, fail on critical advisories
+      # or if the audit service cannot be reached. The full audit, lower severities and the
+      # development-only view are reported only.
+      - name: Production dependency audit gate
+        run: node scripts/ci/dependency-audit.mjs --fail-on critical
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !cancelled() }}
+        with:
+          name: dependency-audit-reports
+          path: tmp/audit/
+          if-no-files-found: warn
+          retention-days: 14
+
+  backup-capture-shell-harness:
+    name: Backup capture shell harness
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24.11.0
+      # Runs the real capture script in a disposable, labelled node:24-bookworm-slim container with fake docker/age/curl
+      # shims. Asserts that the database identity is written into a manifest-covered file. Never skipped silently.
+      - name: Run the backup capture shell harness
+        run: |
+          set -o pipefail
+          mkdir -p tmp/ci
+          node scripts/run-backup-shell-harness.mjs 2>&1 | tee tmp/ci/backup-shell-harness.log || {
+            # Surface the (non-secret, fixture-only) failure reason as an annotation as well.
+            echo "::error title=Backup capture shell harness::$(tail -c 1800 tmp/ci/backup-shell-harness.log | tr '\n' ' ' | sed 's/%/%25/g')"
+            exit 1
+          }
+
+  ci-result:
+    name: CI result
+    needs: [plan, verify, images, storage-maintenance-integration, backup-verifier-security-integration, backup-capture-shell-harness, dependency-security]
+    # Runs whenever the pipeline was not deliberately deferred (including when `plan` itself failed, in
+    # which case outputs.run is empty and the strict check below fails). A deferred push run skips this job.
+    if: ${{ always() && needs.plan.outputs.run != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      # Every needed job must have finished with `success`; skipped, cancelled and failed all fail.
+      - name: Require every job to have succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: printf '%s' "$NEEDS" | node scripts/ci/aggregate-result.mjs

@@ -22,7 +22,7 @@ export function SidebarNav({ roleLabel, steps, currentStep, tip }: SidebarNavPro
         </span>
         <div className="flex items-center justify-between text-xs text-muted-foreground">
           <span>
-            Step {currentStep + 1} of {steps.length}
+            Step {currentStep + 1} of {steps.length} (step progress)
           </span>
           <span>{percent}%</span>
         </div>
@@ -91,7 +91,7 @@ export function MobileStepHeader({ roleLabel, steps, currentStep }: SidebarNavPr
           {roleLabel} setup
         </span>
         <span>
-          Step {currentStep + 1} of {steps.length}
+          Step {currentStep + 1} of {steps.length} (step progress)
         </span>
       </div>
       <Progress value={percent} />

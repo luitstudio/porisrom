@@ -6,7 +6,7 @@ import { Award, Briefcase, Camera, CircleCheck, Clock3, FileText, MapPin, User }
 import { AvatarSelector } from "@/components/onboarding/avatar-uploader";
 import { BentoCard } from "@/components/onboarding/bento-card";
 import { FileDropField } from "@/components/onboarding/file-drop-field";
-import { MultiSelectTags } from "@/components/onboarding/multi-select-tags";
+import { ProfessionalSelector } from "@/components/onboarding/professional-selector";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import {
@@ -30,6 +30,9 @@ type FreelancerProfileStepProps = {
   onChange: (value: FreelancerProfileData) => void;
   onValidityChange: (valid: boolean) => void;
   categories: TaxonomyItem[];
+  skills: TaxonomyItem[];
+  selectedSkills: TaxonomyItem[];
+  onSkillsChange: (skills: TaxonomyItem[]) => void;
   identityDocumentStatus: IdentityReviewStatus;
 };
 
@@ -38,23 +41,13 @@ export function FreelancerProfileStep({
   onChange,
   onValidityChange,
   categories,
+  skills,
+  selectedSkills,
+  onSkillsChange,
   identityDocumentStatus,
 }: FreelancerProfileStepProps) {
   function patch(next: Partial<FreelancerProfileData>) {
     onChange({ ...value, ...next });
-  }
-
-  const categoryById = new Map(categories.map((category) => [category.id, category]));
-  const categoryLabels = Object.fromEntries(
-    categories.map((category) => [category.id, category.name]),
-  );
-
-  function categoriesForIds(ids: string[]) {
-    return ids.map((id) => {
-      const category = categoryById.get(id);
-      if (!category) throw new Error("Selected category is no longer available");
-      return category;
-    });
   }
 
   React.useEffect(() => {
@@ -62,10 +55,12 @@ export function FreelancerProfileStep({
   }, [value.name, value.professions, onValidityChange]);
 
   return (
-    <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+    <div className="grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-3 [&_[data-slot=card]]:border [&_[data-slot=card]]:border-border [&_[data-slot=card]]:shadow-none">
+      <div className="rounded-xl border border-border bg-card px-5 py-4 lg:col-span-3"><p className="text-xs font-medium uppercase tracking-wider text-muted-foreground">Your freelancer profile</p><h2 className="mt-1 text-base font-semibold text-foreground">Build trust with a complete profile</h2><p className="mt-1 text-sm leading-6 text-muted-foreground">Share the essentials now. You can save your progress and return at any time.</p></div>
       <BentoCard title="Profile photo" icon={Camera} rowSpan="2">
         <AvatarSelector
           value={value.profilePhotoFile}
+          previewUrl={value.profilePhotoUrl}
           onPhotoChange={(profilePhotoFile) => patch({ profilePhotoFile })}
         />
       </BentoCard>
@@ -87,6 +82,11 @@ export function FreelancerProfileStep({
             {value.name.length > 0 && value.name.trim().length < 2 && (
               <p className="text-xs text-destructive">Enter your full name.</p>
             )}
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="freelancer-phone" className="text-xs font-medium text-foreground">Phone number</label>
+            <Input id="freelancer-phone" type="tel" autoComplete="tel" placeholder="+91 98765 43210" value={value.phone} onChange={(event) => patch({ phone: event.target.value })} className="min-h-11" />
+            <p className="text-xs text-muted-foreground">Required to finish onboarding. Include a country code outside India.</p>
           </div>
           <Select
             value={value.language}
@@ -112,20 +112,19 @@ export function FreelancerProfileStep({
           maxSizeBytes={MAX_IDENTITY_DOCUMENT_BYTES}
           onFilesChange={(files) => patch({ aadhaarFiles: files.slice(0, 1) })}
         />
-        <p className="text-xs text-muted-foreground">
-          Upload your Aadhaar — both sides, PDF format, max 1MB
-        </p>
         <p className="text-xs leading-5 text-muted-foreground">
           Identity Document Review — your document is reviewed manually by Porisrom for identity verification.
         </p>
         <p className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground" aria-live="polite">
           {identityDocumentStatus === "pending" ? <Clock3 className="size-3.5 text-amber-600" /> : <CircleCheck className="size-3.5" />}
-          {({ not_submitted: "Not submitted", pending: "Pending review", approved: "Approved", rejected: "Rejected ? choose a replacement PDF" })[identityDocumentStatus]}
+          {({ not_submitted: "Not submitted", pending: "Pending review", approved: "Approved", rejected: "Rejected — choose a replacement PDF" })[identityDocumentStatus]}
         </p>
       </BentoCard>
 
       <BentoCard title="Location" icon={MapPin}>
+        <label htmlFor="freelancer-onboarding-address" className="text-xs font-medium text-foreground">Street or city</label>
         <Input
+          id="freelancer-onboarding-address"
           placeholder="Street, city"
           value={value.address}
           onChange={(e) => patch({ address: e.target.value })}
@@ -151,21 +150,11 @@ export function FreelancerProfileStep({
         </div>
       </BentoCard>
 
-      <BentoCard title="Skills" icon={Briefcase}>
-        <MultiSelectTags
-          options={categories.map((category) => category.id)}
-          selected={value.professions.map((category) => category.id)}
-          onChange={(ids) =>
-            patch({ professions: categoriesForIds(ids) })
-          }
-          optionLabels={categoryLabels}
-          placeholder="Select your professions"
-        />
-        {value.professions.length === 0 && (
-          <p className="text-xs text-muted-foreground">
-            Select at least one category to continue.
-          </p>
-        )}
+      <BentoCard title="Professional Information" icon={Briefcase}>
+        <p className="text-sm text-muted-foreground">Choose your professions and skills so clients can find your work.</p>
+        <ProfessionalSelector label="Profession / Service Categories" options={categories} selected={value.professions} onChange={professions => patch({ professions })} creatable createKind="profession" />
+        {value.professions.length === 0 && <p className="text-xs text-muted-foreground">Select at least one category to continue.</p>}
+        <ProfessionalSelector label="Skills" options={skills} selected={selectedSkills} onChange={onSkillsChange} recommendedCategoryIds={value.professions.map(category => category.id)} creatable />
       </BentoCard>
 
       <BentoCard title="Experience" icon={Award}>
@@ -187,7 +176,9 @@ export function FreelancerProfileStep({
       </BentoCard>
 
       <BentoCard title="About" icon={FileText} span="2">
+        <label htmlFor="freelancer-onboarding-about" className="text-xs font-medium text-foreground">About your work</label>
         <Textarea
+          id="freelancer-onboarding-about"
           placeholder="Tell clients about your experience and what makes you great to work with."
           rows={3}
           value={value.about}

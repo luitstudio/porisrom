@@ -2,6 +2,7 @@ import type { JWT } from "next-auth/jwt";
 import type { NextAuthConfig } from "next-auth";
 
 import { backendFetch, BackendApiError } from "@/lib/backend-api";
+import { authLogger } from "@/lib/auth-logger";
 import { createRefreshCoordinator } from "@/lib/refresh-coordinator";
 
 const coordinateRefresh = createRefreshCoordinator<{ accessToken: string; refreshToken: string }>();
@@ -36,6 +37,9 @@ async function refreshAccessToken(token: JWT): Promise<JWT> {
 }
 
 export function createAuthConfig(allowRefresh = true): NextAuthConfig { return {
+  // Never enable Auth.js debug output (it prints tokens/cookies) and never use its default logger (full error objects).
+  debug: false,
+  logger: authLogger,
   pages: {
     signIn: "/auth/login",
   },

@@ -1,0 +1,34 @@
+.page { max-width: 1220px; margin: 0 auto; padding: 48px 36px 20px; color: #111; }
+.title { font-size: clamp(28px, 3vw, 36px); line-height: 1.15; font-weight: 750; letter-spacing: -.04em; }
+.status { border: 0; border-radius: 999px; padding: 5px 11px; font-size: 12px; font-weight: 650; }
+.approved { background: #e3f8e9; color: #008c31; }
+.pending { background: #fff3d9; color: #9b6500; }
+.rejected { background: #ffe8e7; color: #bc3029; }
+.grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 16px; }
+.grid > * { min-width: 0; border: 1px solid transparent; border-radius: 20px; box-shadow: none; padding: 20px; gap: 14px; }
+.grid :global([data-slot="card-header"]), .grid :global([data-slot="card-content"]) { padding: 0; }
+.grid :global([data-slot="card-title"]) { gap: 14px; font-size: 20px; font-weight: 700; letter-spacing: -.025em; }
+.grid :global([data-slot="card-title"]) > svg { box-sizing: content-box; width: 22px; height: 22px; padding: 10px; border-radius: 13px; }
+.grid :global([data-slot="card-content"]) { gap: 12px; }
+.grid input, .grid textarea, .grid :global([data-slot="select-trigger"]) { border: 1px solid #d8dbe4; background: rgba(255,255,255,.82); color: #111; border-radius: 13px; }
+.grid textarea { min-height: 132px; padding: 12px; }
+.grid label { color: #111; font-size: 14px; font-weight: 600; }
+.about { grid-column: span 4; background: #f7f3fc; border-color: #ebe2f8; }
+.photo { grid-column: span 2; background: #f0faf4; border-color: #ddf3e5; }
+.experience { grid-column: span 2; background: #f0f5fd; border-color: #dfe9fc; }
+.location { grid-column: span 4; background: #fff6f2; border-color: #fbe3db; }
+.languages { grid-column: span 3; background: #f0faf4; border-color: #ddf3e5; }
+.categories { grid-column: span 3; background: #f5f0fc; border-color: #e7ddf8; }
+.skills { grid-column: span 6; background: #eef4ff; border-color: #dce7fc; }
+.about :global([data-slot="card-title"]) > svg, .categories :global([data-slot="card-title"]) > svg { background: #e9ddff; color: #6520e8; }
+.photo :global([data-slot="card-title"]) > svg, .languages :global([data-slot="card-title"]) > svg { background: #dcf8e5; color: #00a83c; }
+.experience :global([data-slot="card-title"]) > svg, .skills :global([data-slot="card-title"]) > svg { background: #dceaff; color: #1765ff; }
+.location :global([data-slot="card-title"]) > svg { background: #ffe7dd; color: #f04b35; }
+.photo :global([aria-label="Upload profile photo"]) { width: 110px; height: 110px; }
+.saveRow { border: 0; background: transparent; box-shadow: none; padding: 0; }
+.saveRow :global([data-slot="card-content"]) { padding: 0; }
+.saveRow button { min-height: 44px; border-radius: 999px; background: #6520e8; color: white; padding: 0 22px; }
+.saveRow button:hover { background: #5314ca; }
+.google { --google-link-accent: #6520e8; max-width: 1220px; margin: 0 auto; padding: 0 36px 100px; }
+@media (max-width: 850px) { .grid > * { grid-column: span 3; } .grid > .skills { grid-column: span 6; } }
+@media (max-width: 640px) { .page { padding: 32px 20px 20px; } .grid { grid-template-columns: 1fr; } .grid > *, .grid > .skills { grid-column: auto; } .grid > * { padding: 18px; } .google { padding: 0 20px 110px; } .saveRow :global([data-slot="card-content"]) { align-items: stretch; flex-direction: column; } .saveRow button { width: 100%; } }
