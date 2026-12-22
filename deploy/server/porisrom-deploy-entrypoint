@@ -69,6 +69,7 @@ readonly MAX_SECRET_BYTES=65536
 readonly APP_SERVICES='admission backend frontend admin'
 readonly WORKER_SERVICES='verifier finalizer'
 # Canonical mount lines "<target>|<type>|<source or volume name>|<ro|rw>": what Compose declares for a service ($s) ...
+# shellcheck disable=SC2016  # jq programs: $c, $v, $s and $t are jq variables, not shell expansions
 readonly JQ_DECLARED_MOUNTS='. as $c | $c.services[$s] as $v
   | [ ($v.volumes // [])[] | "\(.target)|\(.type)|\(if .type == "volume" then ($c.volumes[.source].name // .source) else .source end)|\(if .read_only then "ro" else "rw" end)" ]
   + [ ($v.secrets // [])[] | (.target // .source) as $t | "\(if ($t | startswith("/")) then $t else "/run/secrets/" + $t end)|bind|\($c.secrets[.source].file)|ro" ]
@@ -650,7 +651,7 @@ start_release() { # release-dir
 # mounting exactly the declared volumes, binds and secret files with the declared read-only flags, and every delivered
 # secret byte-identical to its canonical file (rotation applied). Paths and modes are logged; contents never.
 verify_runtime_state() {
-  local dir=$1 svc cid created want label declared actual entry var name s kind failed=0 config
+  local dir=$1 svc cid created want label declared actual entry var name failed=0 config line
   compose_for "$dir"
   config=$("${COMPOSE[@]}" --profile verifier --profile finalizer config --format json) || { log 'cannot render the Compose configuration'; return 1; }
   for svc in $APP_SERVICES $WORKER_SERVICES; do
@@ -670,7 +671,7 @@ verify_runtime_state() {
     fi
   done
   for entry in $SECRET_DELIVERY_SPEC; do
-    IFS=: read -r var name s kind <<<"$entry"
+    IFS=: read -r var name _ _ <<<"$entry"
     cmp -s -- "$SECRET_DIR/$name" "$(env_value "$ENV_FILE" "$var")" || { log "the delivered $name differs from the canonical $var file (rotation not applied)"; failed=1; }
   done
   ((failed == 0)) || return 1

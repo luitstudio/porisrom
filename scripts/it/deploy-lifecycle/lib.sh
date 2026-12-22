@@ -57,7 +57,7 @@ publish_images() {
   for t in backend frontend admin migrate admission verifier finalizer; do
     ref="ghcr.io/luitstudio/porisrom-$t"
     docker tag "porisrom-it/$t:$tag" "$ref:$tag"; docker push -q "$ref:$tag" >/dev/null
-    digest=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$ref:$tag" | grep -m1 "^$ref@sha256:")
+    digest=$(grep -m1 "^$ref@sha256:" <<<"$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$ref:$tag")")
     printf 'PORISROM_%s_IMAGE=%s\n' "${t^^}" "$digest" >> "$out"
   done
 }

@@ -155,11 +155,10 @@ phase_b() {
   docker restart "$(cid_of admission)" "$(cid_of verifier)" "$(cid_of finalizer)" >/dev/null
   local i; for i in $(seq 1 30); do all_healthy && break; sleep 2; done
   check 'B9 restarted admission, verifier and finalizer become healthy again (mounts persist)' all_healthy
-  REBOOT_MARK=1
 }
 
 phase_b_after_reboot() {
-  local i; for i in $(seq 1 60); do docker info >/dev/null 2>&1 && break; sleep 1; done
+  local _i; for _i in $(seq 1 60); do docker info >/dev/null 2>&1 && break; sleep 1; done
   check 'B9 after reboot staging stays stopped (on-demand, restart "no")' sh -c "test -z \"\$(docker ps -q --filter label=com.docker.compose.project=porisrom-staging)\""
   ep 'v1 staging-start' after-reboot
   check 'B9 staging-start after reboot succeeded' test "$LAST_RC/$LAST_RESULT" = 0/succeeded
@@ -186,8 +185,8 @@ phase_c() {
 
 staging_data_intact() {
   [[ $(pg 'SELECT v FROM it_marker') == staging-data-must-survive ]] \
-    && docker run --rm -v porisrom-staging_production_public_assets:/v alpine:3.20 cat /v/it-marker.txt | grep -q public-asset \
-    && docker run --rm -v porisrom-staging_production_private_documents:/v alpine:3.20 cat /v/it-marker.txt | grep -q private-doc
+    && [[ $(docker run --rm -v porisrom-staging_production_public_assets:/v alpine:3.20 cat /v/it-marker.txt) == public-asset ]] \
+    && [[ $(docker run --rm -v porisrom-staging_production_private_documents:/v alpine:3.20 cat /v/it-marker.txt) == private-doc ]]
 }
 
 summary() { printf '\nRESULT passed=%s failed=%s\n' "$PASSED" "$FAILED"; ((FAILED == 0)); }
