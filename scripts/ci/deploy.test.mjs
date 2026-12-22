@@ -524,3 +524,141 @@ test("sign-off workflow is manual, protected, secret-free and records the operat
   assert.doesNotMatch(d, /accept_rebuilt/, "the rebuilt-shared-image escape hatch is gone");
   assert.match(d, /signoff_run_id:/); assert.match(d, /staging-signoff/);
 });
+
+// ---------------------------------------------------------------- secret delivery, reconciliation, recovery (staging incident 2026-12-22)
+const hasJq = spawnSync("bash", ["-c", "command -v jq"]).status === 0;
+const linux = process.platform === "linux";
+// A copy of the entrypoint whose root-only constants point at a sandbox: ENV_DIR, the expected owner (the runner) and no chown.
+function sandboxEntry(dir) {
+  const d = dir.replace(/\\/g, "/");
+  const user = spawnSync("id", ["-un"], { encoding: "utf8" }).stdout.trim();
+  const text = readFileSync(entry, "utf8").replace(/\r/g, "")
+    .replace("readonly ENV_DIR=/etc/porisrom", `readonly ENV_DIR=${d}/etc`)
+    .replace("readonly SECRET_FILE_OWNER=root", `readonly SECRET_FILE_OWNER=${user}`)
+    .replace(`readonly DELIVERY_OWNERSHIP="0:$RUNTIME_GID"`, "readonly DELIVERY_OWNERSHIP=''");
+  writeFileSync(join(dir, "entry.sh"), text);
+  mkdirSync(join(dir, "etc", "pki"), { recursive: true }); mkdirSync(join(dir, "state"), { recursive: true }); mkdirSync(join(dir, "bin"), { recursive: true });
+  // stub docker: only `docker info` is used by prepare_secret_delivery
+  writeFileSync(join(dir, "bin", "docker"), `#!/usr/bin/env bash\n[[ $1 == info ]] && { printf '%s\\n' "\${FAKE_SECURITY:-[\\"name=seccomp,profile=builtin\\",\\"name=cgroupns\\"]}"; exit 0; }\nexit 1\n`, { mode: 0o755 });
+  const names = ["ADMISSION_TLS_KEY_FILE:admission.key", "ADMISSION_TLS_CERT_FILE:admission.crt", "ADMISSION_TLS_CLIENT_CA_FILE:admission-client-ca.crt", "VERIFIER_TLS_KEY_FILE:verifier-client.key", "VERIFIER_TLS_CERT_FILE:verifier-client.crt", "VERIFIER_TLS_CA_FILE:verifier-server-ca.crt", "VERIFIER_SIGNING_KEY_FILE:verifier-signing.key"];
+  const env = names.map((n) => { const [k, f] = n.split(":"); writeFileSync(join(dir, "etc", "pki", f), `material of ${f}\n`, { mode: f.endsWith(".key") ? 0o600 : 0o644 }); return `${k}=${d}/etc/pki/${f}`; });
+  writeFileSync(join(dir, "etc", "staging.env"), `${env.join("\n")}\n`, { mode: 0o600 });
+  if (!linux) { // chmod is not honoured here: only the link count is meaningful (modes are asserted on Linux runners)
+    writeFileSync(join(dir, "entry.sh"), readFileSync(join(dir, "entry.sh"), "utf8").replace('[[ $mode == "$SECRET_FILE_MODE" && $links == 1 ]]', "[[ $links == 1 ]]"));
+  }
+  const runIn = (body, extraEnv = {}) => bash(`set +e; source '${d}/entry.sh'; set +e; setup_context staging; STATE='${d}/state'; SECRET_DIR='${d}/state/compose-secrets'; ENV_FILE='${d}/etc/staging.env'; PATH='${d.replace(/^([A-Za-z]):/, (m, l) => `/${l.toLowerCase()}`)}/bin':$PATH; ${body}`, extraEnv);
+  return { d, runIn };
+}
+
+test("secret delivery: canonical files are validated strictly and never loosened", { skip: !hasBash }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "secret-src-"));
+  try {
+    const { d, runIn } = sandboxEntry(dir);
+    const problem = (p, kind) => runIn(`secret_source_problem X '${p}' ${kind}`).stdout.trim();
+    assert.equal(problem(`${d}/etc/pki/admission.crt`, "cert"), "");
+    assert.match(problem("", "key"), /not set/);
+    assert.match(problem("/tmp/elsewhere.key", "key"), /below .*\/etc/, "outside ENV_DIR");
+    assert.match(problem(`${d}/etc/../etc/pki/admission.key`, "key"), /canonical file/, "no .. components");
+    assert.match(problem(`${d}/state/compose-secrets/admission_tls_key`, "key"), /canonical file/, "a delivery copy is never a source");
+    assert.match(problem(`${d}/etc/pki/missing.key`, "key"), /existing regular file/);
+    writeFileSync(join(dir, "etc", "pki", "empty.crt"), "");
+    assert.match(problem(`${d}/etc/pki/empty.crt`, "cert"), /empty/);
+    if (linux) {
+      assert.equal(problem(`${d}/etc/pki/admission.key`, "key"), "");
+      bash(`ln -s '${d}/etc/pki/admission.key' '${d}/etc/pki/link.key'; ln '${d}/etc/pki/verifier-client.key' '${d}/etc/pki/hard.key'`);
+      assert.match(problem(`${d}/etc/pki/link.key`, "key"), /without symbolic links/);
+      assert.match(problem(`${d}/etc/pki/hard.key`, "key"), /one link/, "a hard-linked key could be exposed through another name");
+      bash(`rm -f '${d}/etc/pki/hard.key'; chmod 0644 '${d}/etc/pki/admission.key'; chmod 0664 '${d}/etc/pki/admission.crt'`);
+      assert.match(problem(`${d}/etc/pki/admission.key`, "key"), /private key: it must be mode 600/, "a loosened key is refused");
+      assert.match(problem(`${d}/etc/pki/admission.crt`, "cert"), /writable by group or others/);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("secret delivery: byte-identical copies in a private directory; Compose is pointed at them; refusals change nothing", { skip: !hasBash || !linux }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "secret-dlv-"));
+  try {
+    const { d, runIn } = sandboxEntry(dir);
+    const ok = runIn(`prepare_secret_delivery; echo "n=\${#SECRET_ENV[@]}"; printf '%s\\n' "\${SECRET_ENV[@]}"; compose_for /rel; printf 'compose: %s\\n' "\${COMPOSE[*]}"`);
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.match(ok.stdout, /n=7/);
+    for (const [k, n] of [["ADMISSION_TLS_KEY_FILE", "admission_tls_key"], ["VERIFIER_SIGNING_KEY_FILE", "verifier_signing_key"], ["ADMISSION_TLS_CLIENT_CA_FILE", "admission_client_ca"]]) assert.match(ok.stdout, new RegExp(`^${k}=${d}/state/compose-secrets/${n}$`, "m"));
+    assert.match(ok.stdout, /compose: env ADMISSION_TLS_KEY_FILE=\S+ .* docker compose --project-name porisrom-staging/, "overrides precede the pinned Compose invocation");
+    assert.equal(readFileSync(join(dir, "state", "compose-secrets", "admission_tls_key"), "utf8"), "material of admission.key\n");
+    assert.equal(readFileSync(join(dir, "state", "compose-secrets", "verifier_tls_ca"), "utf8"), "material of verifier-server-ca.crt\n");
+    if (linux) {
+      assert.equal(bash(`stat -c %a '${d}/state/compose-secrets' '${d}/state/compose-secrets/admission_tls_key' '${d}/etc/pki/admission.key'`).stdout.trim(), "700\n440\n600");
+    }
+    // without delivery, compose_for uses the env file as before (no override)
+    assert.match(runIn(`compose_for /rel; printf '%s' "\${COMPOSE[0]}"`).stdout, /^docker$/);
+    // rotation: a replaced canonical file is copied on the next start
+    writeFileSync(join(dir, "etc", "pki", "admission.key"), "rotated key\n", { mode: 0o600 });
+    assert.equal(runIn("prepare_secret_delivery").status, 0);
+    assert.equal(readFileSync(join(dir, "state", "compose-secrets", "admission_tls_key"), "utf8"), "rotated key\n");
+    // user-namespace remapping would break the group mapping: refused
+    const userns = runIn("prepare_secret_delivery", { FAKE_SECURITY: '["name=seccomp","name=userns"]' });
+    assert.notEqual(userns.status, 0); assert.match(userns.stderr, /user-namespace remapping/);
+    // an unusable canonical file stops delivery before anything is rewritten
+    rmSync(join(dir, "state", "compose-secrets"), { recursive: true, force: true });
+    rmSync(join(dir, "etc", "pki", "verifier-client.crt"));
+    const missing = runIn("prepare_secret_delivery");
+    assert.notEqual(missing.status, 0); assert.match(missing.stderr, /VERIFIER_TLS_CERT_FILE must be an existing regular file/);
+    assert.equal(existsSyncSafe(join(dir, "state", "compose-secrets")), false, "nothing delivered on refusal");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+function existsSyncSafe(p) { try { readFileSync(p); return true; } catch (e) { return e.code !== "ENOENT"; } }
+
+test("runtime verification: declared and running mounts are compared exactly (nested, stale and root-only mounts are caught)", { skip: !hasBash || !hasJq }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "mounts-"));
+  try {
+    const config = { services: { verifier: {
+      volumes: [{ type: "volume", source: "production_private_documents", target: "/artifacts/private", read_only: true }, { type: "bind", source: "/opt/porisrom/staging-backups/candidates", target: "/artifacts/backup-candidates", read_only: true }],
+      secrets: [{ source: "verifier_tls_key", target: "verifier_tls_key" }] } },
+      volumes: { production_private_documents: { name: "porisrom-staging_production_private_documents" } },
+      secrets: { verifier_tls_key: { name: "x", file: "/var/lib/porisrom/deployments/staging/compose-secrets/verifier_tls_key" } } };
+    const good = [{ Type: "volume", Name: "porisrom-staging_production_private_documents", Source: "/var/lib/docker/volumes/x/_data", Destination: "/artifacts/private", RW: false },
+      { Type: "bind", Source: "/opt/porisrom/staging-backups/candidates", Destination: "/artifacts/backup-candidates", RW: false },
+      { Type: "bind", Source: "/var/lib/porisrom/deployments/staging/compose-secrets/verifier_tls_key", Destination: "/run/secrets/verifier_tls_key", RW: false }];
+    writeFileSync(join(dir, "config.json"), JSON.stringify(config));
+    const d = dir.replace(/\\/g, "/");
+    const compare = (mounts) => { writeFileSync(join(dir, "mounts.json"), JSON.stringify(mounts));
+      return sourced(`declared=$(jq -r --arg s verifier "$JQ_DECLARED_MOUNTS" '${d}/config.json'); actual=$(jq -r "$JQ_ACTUAL_MOUNTS" '${d}/mounts.json'); [[ $declared == "$actual" ]] && echo same || echo differ`).stdout.trim(); };
+    assert.equal(compare(good), "same");
+    assert.equal(compare(good.map((m) => (m.Destination === "/run/secrets/verifier_tls_key" ? { ...m, Source: "/etc/porisrom/staging-pki/runtime/verifier-client.key" } : m))), "differ", "a stale container mounting the root-only original");
+    assert.equal(compare(good.map((m) => (m.Destination === "/artifacts/backup-candidates" ? { ...m, RW: true } : m))), "differ", "a writable inbox");
+    assert.equal(compare([...good, { Type: "bind", Source: "/", Destination: "/host", RW: true }]), "differ", "an undeclared mount");
+    assert.equal(compare(good.slice(1)), "differ", "a missing mount");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("lifecycle contract: application containers are always recreated and verified; PostgreSQL never is; output stays on the server", () => {
+  const e = read("deploy/server/porisrom-deploy-entrypoint");
+  const start = /start_release\(\) \{[\s\S]+?\n\}/.exec(e)[0];
+  assert.match(start, /up -d --wait --wait-timeout 120 postgres \\\n/, "postgres is started without --force-recreate");
+  assert.match(start, /up -d --wait --wait-timeout 300 --force-recreate \$APP_SERVICES/);
+  assert.match(start, /--profile verifier --profile finalizer up -d --wait --wait-timeout 180 --force-recreate \$WORKER_SERVICES/);
+  assert.match(start, /SECRET_ENV\[@\]\} > 0\)\) \|\| \{ log 'internal: secret delivery was not prepared/, "refuses to start without delivered secrets");
+  assert.match(e, /^readonly APP_SERVICES='admission backend frontend admin'$/m);
+  assert.match(e, /^verify_running\(\) \{ start_release "\$1" && verify_runtime_state "\$1" && workers_stable "\$1" && verify_identity "\$1" && run_smoke; \}$/m);
+  assert.match(/preflight\(\) \{[\s\S]+?\n\}/.exec(e)[0], /prepare_secret_delivery/);
+  const diag = /record_failure_diagnostics\(\) \{[\s\S]+?\n\}/.exec(e)[0];
+  assert.match(diag, /docker logs --tail 200 "\$cid" > "\$out\/\$svc\.log"/, "container output only to a root-only file");
+  assert.equal((diag.match(/docker logs/g) ?? []).length, 1);
+  assert.equal((e.match(/record_failure_diagnostics "\$/g) ?? []).length, 3, "deploy, rollback and staging-start record diagnostics");
+  // recovery is local, interactive, staging-only and limited to zero-migration verification failures
+  const rec = /cmd_recover_blocked\(\) \{[\s\S]+?\n\}/.exec(e)[0];
+  assert.match(rec, /\[\[ \$ENV_NAME == staging \]\]/); assert.match(rec, /\[\[ -t 0 \]\]/);
+  assert.match(rec, /\.status == "failed_blocked" and \.migrations_applied == 0/);
+  assert.match(rec, /history_append cleared recover_blocked/);
+  assert.doesNotMatch(rec, /IN_PROGRESS"?\s*$|rm -f[^\n]*IN_PROGRESS|ln -s/m, "never removes IN_PROGRESS or moves current/previous");
+  assert.doesNotMatch(e, /volume rm|down -v|--volumes/);
+  assert.doesNotMatch(read("deploy/server/bootstrap-ci-access.sh"), /recover-blocked/, "never reachable over the CI keys");
+});
+
+test("server entrypoint: recover-blocked refuses production and non-interactive use", { skip: !hasBash }, () => {
+  const prod = sourced("main production recover-blocked </dev/null; echo rc=$?");
+  // main requires root before dispatch; as non-root the refusal is the root check, as root (CI containers) the verb's own checks
+  assert.match(`${prod.stdout}${prod.stderr}`, /staging-only|must run as root/);
+  const stg = sourced("EUID_OVERRIDE=1; setup_context staging; cmd_recover_blocked </dev/null; echo rc=$?");
+  assert.match(`${stg.stdout}${stg.stderr}`, /recover-blocked is interactive/);
+});

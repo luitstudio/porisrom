@@ -110,6 +110,13 @@ services:
 
   # Not exposed publicly. Production supplies independent mTLS material and a
   # restricted admission DB URL; it never receives verifier signing keys.
+  #
+  # File-backed secrets: standalone Compose bind-mounts each top-level `secrets.<name>.file` read-only and keeps the
+  # HOST file's owner and mode (service-level uid/gid/mode are Swarm-only and ignored, so they are not declared here).
+  # The server entrypoint therefore never mounts the root-only originals: it delivers byte-identical copies readable
+  # only by the images' runtime group (root:1000 0440 inside a root-only 0700 directory), points the *_FILE variables
+  # at them, force-recreates every application container and verifies the running mounts (porisrom-deploy-entrypoint,
+  # prepare_secret_delivery / verify_runtime_state).
   admission:
     build: { context: ., target: admission }
     environment:
@@ -120,19 +127,10 @@ services:
     secrets:
       - source: admission_tls_key
         target: admission_tls_key
-        uid: "1000"
-        gid: "1000"
-        mode: 0400
       - source: admission_tls_cert
         target: admission_tls_cert
-        uid: "1000"
-        gid: "1000"
-        mode: 0400
       - source: admission_client_ca
         target: admission_client_ca
-        uid: "1000"
-        gid: "1000"
-        mode: 0400
     depends_on:
       postgres:
         condition: service_healthy
@@ -160,41 +158,40 @@ services:
       VERIFIER_TLS_CERT_FILE: /run/secrets/verifier_tls_cert
       VERIFIER_TLS_CA_FILE: /run/secrets/verifier_tls_ca
       VERIFIER_SIGNING_KEY_FILE: /run/secrets/verifier_signing_key
-      VERIFIER_CANDIDATE_INBOX_ROOT: /artifacts/private/backup-candidates
+      VERIFIER_CANDIDATE_INBOX_ROOT: /artifacts/backup-candidates
       VERIFIER_STAGING_ROOT: /tmp/staging
       VERIFIER_CANONICAL_ROOT: /tmp/canonical
+      VERIFIER_READY_FILE: /tmp/porisrom-ready
       VERIFIER_PRINCIPAL_ID: ${VERIFIER_PRINCIPAL_ID:?Supply the registered verifier principal}
       VERIFIER_CERTIFICATE_FINGERPRINT: ${VERIFIER_CERTIFICATE_FINGERPRINT:?Supply the registered verifier certificate fingerprint}
+    # Every mount target is a SIBLING, never nested: a bind below a read-only volume needs its mountpoint to exist inside
+    # that volume (Docker cannot create it through the read-only parent), which fails on any volume that lacks it and
+    # would let the backend (which writes production_private_documents) shape the verifier's inbox mountpoint.
     volumes:
       - production_public_assets:/artifacts/public:ro
       - production_private_documents:/artifacts/private:ro
       - type: bind
         source: ${PORISROM_BACKUP_CANDIDATE_ROOT:?Supply the root-owned verifier candidate inbox path}
-        target: /artifacts/private/backup-candidates
+        target: /artifacts/backup-candidates
         read_only: true
         bind:
           create_host_path: false
     secrets:
       - source: verifier_tls_key
         target: verifier_tls_key
-        uid: "1000"
-        gid: "1000"
-        mode: 0400
       - source: verifier_tls_cert
         target: verifier_tls_cert
-        uid: "1000"
-        gid: "1000"
-        mode: 0400
       - source: verifier_tls_ca
         target: verifier_tls_ca
-        uid: "1000"
-        gid: "1000"
-        mode: 0400
       - source: verifier_signing_key
         target: verifier_signing_key
-        uid: "1000"
-        gid: "1000"
-        mode: 0400
+    # Ready only after the real startup path succeeded: TLS material parsed, signing key loaded, inbox readable,
+    # database reachable through the restricted dispatcher role and an authorized mTLS handshake with admission completed.
+    healthcheck:
+      test: [CMD-SHELL, test -f /tmp/porisrom-ready]
+      interval: 5s
+      timeout: 3s
+      retries: 12
     read_only: true
     tmpfs: [/tmp]
     restart: "no"
@@ -211,6 +208,13 @@ services:
     environment:
       FINALIZER_DATABASE_URL: ${FINALIZER_DATABASE_URL:?Supply the restricted finalizer PostgreSQL URL}
       FINALIZER_WORKER_ID: ${FINALIZER_WORKER_ID:?Supply a stable finalizer worker identity}
+      FINALIZER_READY_FILE: /tmp/porisrom-ready
+    # Ready only after its first real claim query through the restricted finalizer role succeeded.
+    healthcheck:
+      test: [CMD-SHELL, test -f /tmp/porisrom-ready]
+      interval: 5s
+      timeout: 3s
+      retries: 12
     depends_on:
       postgres:
         condition: service_healthy

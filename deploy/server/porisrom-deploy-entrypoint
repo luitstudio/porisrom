@@ -11,6 +11,8 @@
 #
 # Local operator use (NOT in the CI users' sudoers rules, so unreachable over SSH):
 #   <entrypoint> <env> adopt-record     one-time, interactive verification and recording of the existing stack
+#   <entrypoint> staging recover-blocked interactive: clear a staging BLOCKED left by a failed verification with zero
+#                                        migrations applied, after proving the adopted database and its schema
 #
 # Mutating requests run in a DETACHED worker (`<env> --worker <base>`): an SSH disconnect or a runner crash cannot
 # kill a half-finished deployment. A worker that dies mid-change leaves IN_PROGRESS, which blocks further requests
@@ -59,6 +61,20 @@ readonly ATTEST_TOKEN_FILE=$ENV_DIR/attestation.gh-token # optional read-only to
 readonly SECRET_FILE_OWNER=root                          # owner every credential file must have
 readonly SECRET_FILE_MODE=600                            # and its exact mode (tests substitute the runner's values where chmod is not honoured)
 readonly DOCKER_CREDENTIAL_FILE=$DOCKER_CONFIG/config.json
+# File-backed Compose secrets, delivered by prepare_secret_delivery: <variable>:<Compose secret name>:<service>:<key|cert>.
+readonly SECRET_DELIVERY_SPEC='ADMISSION_TLS_KEY_FILE:admission_tls_key:admission:key ADMISSION_TLS_CERT_FILE:admission_tls_cert:admission:cert ADMISSION_TLS_CLIENT_CA_FILE:admission_client_ca:admission:cert VERIFIER_TLS_KEY_FILE:verifier_tls_key:verifier:key VERIFIER_TLS_CERT_FILE:verifier_tls_cert:verifier:cert VERIFIER_TLS_CA_FILE:verifier_tls_ca:verifier:cert VERIFIER_SIGNING_KEY_FILE:verifier_signing_key:verifier:key'
+readonly RUNTIME_GID=1000                    # group of the `node` user every application image runs as (Dockerfile USER node)
+readonly DELIVERY_OWNERSHIP="0:$RUNTIME_GID" # owner of the delivered copies (tests substitute '' where chown is not permitted)
+readonly MAX_SECRET_BYTES=65536
+readonly APP_SERVICES='admission backend frontend admin'
+readonly WORKER_SERVICES='verifier finalizer'
+# Canonical mount lines "<target>|<type>|<source or volume name>|<ro|rw>": what Compose declares for a service ($s) ...
+readonly JQ_DECLARED_MOUNTS='. as $c | $c.services[$s] as $v
+  | [ ($v.volumes // [])[] | "\(.target)|\(.type)|\(if .type == "volume" then ($c.volumes[.source].name // .source) else .source end)|\(if .read_only then "ro" else "rw" end)" ]
+  + [ ($v.secrets // [])[] | (.target // .source) as $t | "\(if ($t | startswith("/")) then $t else "/run/secrets/" + $t end)|bind|\($c.secrets[.source].file)|ro" ]
+  | sort | .[]'
+# ... and what a running container actually mounts (docker inspect .Mounts).
+readonly JQ_ACTUAL_MOUNTS='[ .[] | "\(.Destination)|\(.Type)|\(if .Type == "volume" then .Name else .Source end)|\(if .RW then "rw" else "ro" end)" ] | sort | .[]'
 
 log() { printf '[porisrom-deploy] %s\n' "$*" || true; }
 die() { printf '[porisrom-deploy] ERROR: %s\n' "$*" >&2 || true; exit "${2:-1}"; }
@@ -309,6 +325,24 @@ verify_attestations() {
   log 'attestations verified: seven image digests, release manifest and deployment files (repository, signer workflow, source commit)'
 }
 
+# secret_source_problem <variable> <path> <key|cert>: why a CANONICAL secret file is unusable (no output = usable).
+# Canonical files stay root-only: a private key is exactly $SECRET_FILE_MODE with a single link, a certificate is not
+# writable by group or others. Paths must be real (no symbolic link component) and below $ENV_DIR, never the delivery copies.
+secret_source_problem() {
+  local var=$1 p=$2 kind=$3 owner mode links size
+  [[ -n $p ]] || { echo "$var is not set in $ENV_FILE"; return; }
+  [[ $p == "$ENV_DIR"/* && $p != *..* && $p != "${SECRET_DIR:-/nonexistent}"/* ]] || { echo "$var must name a canonical file below $ENV_DIR (not a delivery copy)"; return; }
+  [[ -f $p && ! -L $p && $(realpath -e -- "$p" 2>/dev/null) == "$p" ]] || { echo "$var must be an existing regular file reached without symbolic links"; return; }
+  read -r owner mode links size < <(stat -c '%U %a %h %s' -- "$p")
+  [[ $owner == "$SECRET_FILE_OWNER" ]] || { echo "$var must be owned by $SECRET_FILE_OWNER"; return; }
+  ((size > 0 && size <= MAX_SECRET_BYTES)) || { echo "$var is empty or larger than $MAX_SECRET_BYTES bytes"; return; }
+  if [[ $kind == key ]]; then
+    [[ $mode == "$SECRET_FILE_MODE" && $links == 1 ]] || echo "$var is a private key: it must be mode $SECRET_FILE_MODE with one link (found mode $mode, $links links)"
+  else
+    (((8#$mode & 8#022) == 0)) || echo "$var must not be writable by group or others (found mode $mode)"
+  fi
+}
+
 # enforce_release_order <this publish run id>: replay and downgrade protection. A validly attested but OLDER release
 # (a vulnerable build, or another commit's manifest replayed with a genuine bundle) must not be deployed again by a
 # caller who only holds the deploy key. The publishing run id grows monotonically, so a deployment must come from a
@@ -331,15 +365,56 @@ setup_context() {
   PG_VOLUME_SUFFIX=production_postgres_18
   if [[ $ENV_NAME == production ]]; then PROJECT=porisrom-production; MIN_AVAIL_KIB=1572864; else PROJECT=porisrom-staging; MIN_AVAIL_KIB=4194304; fi
   PG_VOLUME="${PROJECT}_${PG_VOLUME_SUFFIX}"
+  SECRET_DIR="$STATE/compose-secrets"; SECRET_ENV=(); START_EPOCH=0
   MUTATED=0
 }
 
-# compose_for <release-dir>: fills COMPOSE with a fully pinned invocation (explicit env files and project name).
+# compose_for <release-dir>: fills COMPOSE with a fully pinned invocation (explicit env files and project name). Once
+# prepare_secret_delivery ran, the *_FILE variables are overridden in Compose's process environment (which takes
+# precedence over --env-file) so every secret is mounted from its delivered copy, never from the root-only original.
 compose_for() {
   local dir=$1
-  COMPOSE=(docker compose --project-name "$PROJECT" --project-directory "$dir" --env-file "$ENV_FILE" --env-file "$dir/release.images.env"
+  COMPOSE=()
+  ((${#SECRET_ENV[@]} == 0)) || COMPOSE=(env "${SECRET_ENV[@]}")
+  COMPOSE+=(docker compose --project-name "$PROJECT" --project-directory "$dir" --env-file "$ENV_FILE" --env-file "$dir/release.images.env"
     --file "$dir/compose.production.yml" --file "$dir/compose.production.images.yml")
   if [[ $ENV_NAME == staging ]]; then COMPOSE+=(--file "$dir/compose.vps-staging.yml"); fi
+}
+
+# prepare_secret_delivery: standalone Compose bind-mounts a file-backed secret with the HOST file's owner and mode
+# (service-level uid/gid/mode are Swarm-only and ignored) and every image runs as the unprivileged `node` user, so the
+# root-only originals cannot be mounted (EACCES) and must not be loosened. Every start of the stack therefore validates
+# the canonical files and refreshes byte-identical copies, root:$RUNTIME_GID 0440, in a root-only 0700 directory of the
+# deployment state (persistent, so containers with a restart policy still find them after a reboot), then points Compose
+# at those copies. Rotation: replace the canonical file and run deploy, staging-start or rollback; the copy is refreshed,
+# every application container is recreated and verify_runtime_state proves each one mounts the current bytes.
+prepare_secret_delivery() {
+  local entry var name svc kind src dst tmp p problems='' security
+  SECRET_ENV=()
+  security=$(docker info --format '{{json .SecurityOptions}}' 2>/dev/null) || die 'cannot read the Docker security options' 69
+  [[ $security != *userns* && $security != *rootless* ]] || die "Docker uses user-namespace remapping or runs rootless: container group $RUNTIME_GID would not be host group $RUNTIME_GID, so secret delivery is refused" 78
+  for entry in $SECRET_DELIVERY_SPEC; do
+    IFS=: read -r var name svc kind <<<"$entry"
+    p=$(secret_source_problem "$var" "$(env_value "$ENV_FILE" "$var")" "$kind")
+    [[ -z $p ]] || problems+="  $p"$'\n'
+  done
+  [[ -z $problems ]] || { printf '%s' "$problems" >&2; die "the canonical secret files named in $ENV_FILE are not usable; fix the files (never loosen them)" 78; }
+  [[ ! -L $SECRET_DIR ]] || die "$SECRET_DIR must not be a symbolic link" 78
+  install -d -m 0700 "$SECRET_DIR"; chmod 0700 "$SECRET_DIR"
+  [[ $(stat -c '%U %a' "$SECRET_DIR") == "$SECRET_FILE_OWNER 700" ]] || die "$SECRET_DIR must be owned by $SECRET_FILE_OWNER with mode 700" 78
+  find "$SECRET_DIR" -maxdepth 1 -type f -name '.*.tmp.*' -delete 2>/dev/null || true
+  for entry in $SECRET_DELIVERY_SPEC; do
+    IFS=: read -r var name svc kind <<<"$entry"
+    src=$(env_value "$ENV_FILE" "$var"); dst="$SECRET_DIR/$name"
+    tmp=$(mktemp "$SECRET_DIR/.$name.tmp.XXXXXX")
+    cat -- "$src" > "$tmp"
+    [[ -z $DELIVERY_OWNERSHIP ]] || chown "$DELIVERY_OWNERSHIP" "$tmp"
+    chmod 0440 "$tmp"
+    cmp -s -- "$src" "$tmp" || { rm -f -- "$tmp"; die "the delivered copy of $var does not match its source" 78; }
+    mv -fT -- "$tmp" "$dst"
+    SECRET_ENV+=("$var=$dst")
+  done
+  log "secret delivery refreshed: ${#SECRET_ENV[@]} files (originals unchanged; copies group $RUNTIME_GID, mode 0440, in $SECRET_DIR)"
 }
 
 # ---------------------------------------------------------------- state and history
@@ -453,6 +528,7 @@ preflight() {
   [[ -f $ENV_FILE && $(stat -c '%U %a' "$ENV_FILE") == 'root 600' ]] || die "$ENV_FILE must exist, be owned by root and mode 600" 78
   docker info >/dev/null 2>&1 || die 'the Docker daemon is not reachable' 69
   docker compose version >/dev/null 2>&1 || die 'docker compose v2 is not available' 69
+  command -v jq >/dev/null 2>&1 || die 'jq is required to verify the running container configuration' 69
   free_kib=$(df --output=avail -k /var/lib/docker | tail -n1 | tr -d ' ')
   ((free_kib >= MIN_FREE_DISK_KIB)) || die "free disk ${free_kib} KiB is below the required ${MIN_FREE_DISK_KIB} KiB" 73
   avail=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)
@@ -466,6 +542,9 @@ preflight() {
     out=$(check_isolation "$ENV_DIR/production.env" "$ENV_FILE") || { printf '%s\n' "$out" >&2; die 'staging is not isolated from production' 78; }
     root=$(env_value "$ENV_FILE" PORISROM_BACKUP_CANDIDATE_ROOT); [[ -d $root ]] || die 'the staging backup candidate directory does not exist' 78
   fi
+  prepare_secret_delivery
+  compose_for "$rel"
+  "${COMPOSE[@]}" config --quiet >/dev/null || die 'Compose configuration failed validation with the delivered secret paths' 78
   log "preflight passed: disk ${free_kib} KiB free, memory ${avail} KiB available"
 }
 
@@ -531,21 +610,88 @@ verify_identity() { # release-dir
   log 'release identity verified: all six services run the manifest digests'
 }
 
-workers_stable() { # release-dir; verifier/finalizer must still be running after a settle period
+workers_stable() { # release-dir; verifier/finalizer must still be running, healthy and unrestarted after a settle period
   compose_for "$1"; sleep "${PORISROM_WORKER_SETTLE_SECONDS:-20}"
-  local svc cid state restarts
-  for svc in verifier finalizer; do
+  local svc cid state restarts health
+  for svc in $WORKER_SERVICES; do
     cid=$("${COMPOSE[@]}" --profile verifier --profile finalizer ps -q "$svc"); [[ -n $cid ]] || { log "$svc is not present"; return 1; }
     state=$(docker inspect --format '{{.State.Status}}' "$cid"); restarts=$(docker inspect --format '{{.RestartCount}}' "$cid")
-    [[ $state == running && $restarts == 0 ]] || { log "$svc is $state with $restarts restarts"; return 1; }
+    health=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cid")
+    [[ $state == running && $restarts == 0 && ( $health == healthy || $health == none ) ]] || { log "$svc is $state (health $health) with $restarts restarts"; return 1; }
+  done
+}
+
+require_runtime_users() { # release-dir: every image must run as the `node` user the delivered secrets are made readable for
+  local var ref user
+  for var in $IMAGE_VARS_REAL; do
+    ref=$(env_value "$1/release.images.env" "$var")
+    user=$(docker image inspect --format '{{.Config.User}}' "$ref" 2>/dev/null) || { log "$var image $ref is not present"; return 1; }
+    [[ $user == node ]] || { log "$var runs as '$user', not node: the delivered secrets would be unreadable or over-exposed"; return 1; }
   done
 }
 
 start_release() { # release-dir
   compose_for "$1"
+  ((${#SECRET_ENV[@]} > 0)) || { log 'internal: secret delivery was not prepared; refusing to start services'; return 1; }
+  require_runtime_users "$1" || return 1
+  START_EPOCH=$(date -u +%s)
   # Callers run this inside an `if`, where `set -e` is inactive, so the steps are chained explicitly.
-  "${COMPOSE[@]}" up -d --wait --wait-timeout 300 postgres admission backend frontend admin \
-    && "${COMPOSE[@]}" --profile verifier --profile finalizer up -d --wait --wait-timeout 120 verifier finalizer
+  # Application containers are ALWAYS recreated. Compose's change detection (com.docker.compose.config-hash) covers
+  # neither the host path nor the content of a file-backed secret, so a container left by an earlier attempt would
+  # otherwise be restarted with its old mounts. PostgreSQL is never force-recreated; its data volume is never touched.
+  # shellcheck disable=SC2086  # the service lists are fixed constants and are split on purpose
+  "${COMPOSE[@]}" up -d --wait --wait-timeout 120 postgres \
+    && "${COMPOSE[@]}" up -d --wait --wait-timeout 300 --force-recreate $APP_SERVICES \
+    && "${COMPOSE[@]}" --profile verifier --profile finalizer up -d --wait --wait-timeout 180 --force-recreate $WORKER_SERVICES
+}
+
+# verify_runtime_state <release-dir>: the RUNNING application containers must be exactly what this start declared:
+# created by it (never a stale container from an earlier attempt), carrying the current Compose configuration hash,
+# mounting exactly the declared volumes, binds and secret files with the declared read-only flags, and every delivered
+# secret byte-identical to its canonical file (rotation applied). Paths and modes are logged; contents never.
+verify_runtime_state() {
+  local dir=$1 svc cid created want label declared actual entry var name s kind failed=0 config
+  compose_for "$dir"
+  config=$("${COMPOSE[@]}" --profile verifier --profile finalizer config --format json) || { log 'cannot render the Compose configuration'; return 1; }
+  for svc in $APP_SERVICES $WORKER_SERVICES; do
+    cid=$("${COMPOSE[@]}" --profile verifier --profile finalizer ps -q "$svc")
+    [[ -n $cid && $cid != *$'\n'* ]] || { log "$svc: expected exactly one running container"; failed=1; continue; }
+    created=$(date -u -d "$(docker inspect --format '{{.Created}}' "$cid")" +%s 2>/dev/null) || created=0
+    ((created >= START_EPOCH)) || { log "$svc: the running container predates this start (stale configuration)"; failed=1; }
+    want=$("${COMPOSE[@]}" --profile verifier --profile finalizer config --hash "$svc" | awk '{print $2}')
+    label=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$cid")
+    [[ -n $want && $label == "$want" ]] || { log "$svc: the running configuration differs from the declared one"; failed=1; }
+    declared=$(jq -r --arg s "$svc" "$JQ_DECLARED_MOUNTS" <<<"$config")
+    actual=$(docker inspect --format '{{json .Mounts}}' "$cid" | jq -r "$JQ_ACTUAL_MOUNTS")
+    if [[ $declared != "$actual" ]]; then
+      failed=1; log "$svc: the running mounts differ from the declared configuration"
+      while IFS= read -r line; do log "  declared only: $line"; done < <(comm -23 <(printf '%s\n' "$declared") <(printf '%s\n' "$actual"))
+      while IFS= read -r line; do log "  running only:  $line"; done < <(comm -13 <(printf '%s\n' "$declared") <(printf '%s\n' "$actual"))
+    fi
+  done
+  for entry in $SECRET_DELIVERY_SPEC; do
+    IFS=: read -r var name s kind <<<"$entry"
+    cmp -s -- "$SECRET_DIR/$name" "$(env_value "$ENV_FILE" "$var")" || { log "the delivered $name differs from the canonical $var file (rotation not applied)"; failed=1; }
+  done
+  ((failed == 0)) || return 1
+  log 'runtime state verified: every application container was created by this start, runs the declared configuration and mounts exactly the declared volumes, binds and current secret copies'
+}
+
+# record_failure_diagnostics <release-dir>: non-secret container facts (state, exit code, OOM, health, mount paths) go to
+# the log; application output, which can echo configuration, is kept on the server only (root-only, never streamed).
+record_failure_diagnostics() {
+  local dir=$1 svc cid out line
+  compose_for "$dir"
+  out="$STATE/logs/$(date -u +%Y%m%dT%H%M%SZ)-diagnostics"
+  install -d -m 0700 "$out"
+  for svc in $APP_SERVICES $WORKER_SERVICES; do
+    cid=$("${COMPOSE[@]}" --profile verifier --profile finalizer ps -aq "$svc" 2>/dev/null | head -n1) || cid=''
+    [[ -n $cid ]] || { log "diagnostics $svc: no container"; continue; }
+    log "diagnostics $svc: $(docker inspect --format 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} restarts={{.RestartCount}} health={{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} created={{.Created}}' "$cid" 2>/dev/null)"
+    while IFS= read -r line; do [[ -z $line ]] || log "  $line"; done < <(docker inspect --format '{{range .Mounts}}{{printf "mount %s <- %s (%s, rw=%t)\n" .Destination (or .Name .Source) .Type .RW}}{{end}}' "$cid" 2>/dev/null)
+    (umask 077; docker logs --tail 200 "$cid" > "$out/$svc.log" 2>&1) || true
+  done
+  log "container output is not printed here; it is kept for the operator in $out (root only)"
 }
 
 run_smoke() {
@@ -553,7 +699,7 @@ run_smoke() {
   "$SMOKE" --env "$ENV_NAME" --mode local && "$SMOKE" --env "$ENV_NAME" --mode edge
 }
 
-verify_running() { start_release "$1" && workers_stable "$1" && verify_identity "$1" && run_smoke; }
+verify_running() { start_release "$1" && verify_runtime_state "$1" && workers_stable "$1" && verify_identity "$1" && run_smoke; }
 
 # ---------------------------------------------------------------- verbs
 
@@ -634,6 +780,7 @@ cmd_deploy() {
     finish_operation; emit_result succeeded "$release_id"; return 0
   fi
   log 'post-start verification failed'
+  record_failure_diagnostics "$rel"
   if ((applied == 0)) && [[ -n $previous && -d $RELEASES/$previous ]] && [[ $(migration_state "$RELEASES/$previous") == up_to_date ]] \
      && [[ $(migration_listing_hash "$RELEASES/$previous") == "$(migration_listing_hash "$rel")" ]]; then
     log "no schema change in this run and the previous release has the identical migration set: restoring the previous images"
@@ -673,7 +820,7 @@ cmd_rollback() {
     ln -sfn "$target" "$STATE/current"; ln -sfn "$current" "$STATE/previous"
     history_append succeeded rollback "$(basename "$target")" "$(meta_value "$target/release.meta" source_sha)" "$(sha256sum "$target/release-manifest.json" | cut -d' ' -f1)" - 0 "$(basename "$current")"
     finish_operation; emit_result succeeded "$(basename "$target")"
-  else block "rollback to $(basename "$target") failed verification"; emit_result blocked "$(basename "$target")"; exit 30; fi
+  else record_failure_diagnostics "$target"; block "rollback to $(basename "$target") failed verification"; emit_result blocked "$(basename "$target")"; exit 30; fi
 }
 
 cmd_staging_start() {
@@ -686,7 +833,7 @@ cmd_staging_start() {
   preflight "$cur"; SHARED_SET=$(shared_set_hash "$cur/release.images.env")
   ensure_database_identity "$cur"
   mutating
-  if verify_running "$cur"; then finish_operation; emit_result succeeded "$(basename "$cur")"; else block 'staging failed verification after start'; emit_result blocked "$(basename "$cur")"; exit 30; fi
+  if verify_running "$cur"; then finish_operation; emit_result succeeded "$(basename "$cur")"; else record_failure_diagnostics "$cur"; block 'staging failed verification after start'; emit_result blocked "$(basename "$cur")"; exit 30; fi
 }
 
 cmd_staging_stop() {
@@ -701,6 +848,48 @@ cmd_staging_stop() {
   finish_operation; emit_result stopped "$(basename "$cur")"
 }
 
+# Local operator use only (like adopt-record: interactive, root, NOT in the CI users' sudoers rules). Clears a STAGING
+# BLOCKED marker left by a deployment that failed post-start verification WITHOUT applying a migration, after proving
+# that the database is the adopted one and its schema is exactly what that release expects. It stops the staging stack
+# (containers, networks, volumes and data are kept), archives the marker and records the recovery in history. It never
+# removes IN_PROGRESS, never changes current/previous, never marks a release succeeded and never touches production;
+# any other kind of BLOCKED (a failed or partial migration, an unprovable state) is refused and needs a reviewed decision.
+cmd_recover_blocked() {
+  [[ $ENV_NAME == staging ]] || die 'recover-blocked is staging-only; a production BLOCKED state is cleared only through the reviewed incident procedure' 64
+  [[ -t 0 ]] || die 'recover-blocked is interactive' 64
+  install -d -m 0755 "$(dirname "$LOCK_FILE")"; exec 9>"$LOCK_FILE"
+  flock -n 9 || die 'another deployment or staging operation holds the server lock' 75
+  [[ -f $STATE/initialized && -f $STATE/identity ]] || die "$ENV_NAME has no recorded identity" 78
+  [[ -f $STATE/BLOCKED ]] || die "$ENV_NAME is not blocked; nothing to recover" 64
+  [[ ! -e $STATE/IN_PROGRESS ]] || die "an operation did not finish ($(cat "$STATE/IN_PROGRESS")); inspect it first (this tool never removes IN_PROGRESS)" 75
+  command -v jq >/dev/null 2>&1 || die 'jq is required' 69
+  local last release sha manifest run previous reason rel answer dest
+  last=$(tail -n 1 "$STATE/history.jsonl" 2>/dev/null || true)
+  jq -e '.environment == "staging" and .action == "deploy" and .status == "failed_blocked" and .migrations_applied == 0' <<<"$last" >/dev/null 2>&1 \
+    || die 'the last history record is not a staging deployment that failed verification with zero migrations applied; no other BLOCKED state is cleared by this tool' 64
+  release=$(jq -r .release_id <<<"$last"); sha=$(jq -r .source_sha <<<"$last"); manifest=$(jq -r .manifest_sha256 <<<"$last")
+  run=$(jq -r .publish_run <<<"$last"); previous=$(jq -r .previous_release <<<"$last")
+  [[ $release =~ ^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}$ && $sha =~ ^[0-9a-f]{40}$ && $manifest =~ ^[0-9a-f]{64}$ && $run =~ ^[0-9]+$ ]] || die 'the history record is malformed' 65
+  reason=$(cat "$STATE/BLOCKED")
+  [[ $reason == *"release $release failed verification"* ]] || die "BLOCKED does not describe the last recorded release $release: $reason" 64
+  rel="$RELEASES/$release"; [[ -d $rel && ! -L $rel ]] || die "the release directory $rel is missing" 78
+  WORK=$(mktemp -d); trap 'rm -rf -- "$WORK"' EXIT
+  ensure_database_identity "$rel"
+  [[ $(migration_state "$rel") == up_to_date ]] || { sed 's/^/  /' "$WORK/migrate-status.txt" | head -n 20; die 'the schema is not exactly what the failed release expects; BLOCKED stays' 31; }
+  printf 'Environment: %s\nBLOCKED: %s\nFailed release: %s (source %s, publishing run %s, migrations applied: 0)\nDatabase: adopted identity verified, schema up to date for that release\n' "$ENV_NAME" "$reason" "$release" "$sha" "$run"
+  printf 'This stops the staging stack (data kept), archives BLOCKED and records the recovery. The release is NOT marked succeeded.\n'
+  read -r -p "Type the failed release id to clear BLOCKED: " answer
+  [[ $answer == "$release" ]] || die 'confirmation did not match; nothing changed' 64
+  compose_for "$rel"
+  "${COMPOSE[@]}" --profile verifier --profile finalizer stop
+  install -d -m 0700 "$STATE/recovery"
+  dest="$STATE/recovery/$(date -u +%Y%m%dT%H%M%SZ)-$release.BLOCKED"
+  mv -T -- "$STATE/BLOCKED" "$dest"
+  R_RUN=$run; SHARED_SET=-
+  history_append cleared recover_blocked "$release" "$sha" "$manifest" - 0 "${previous:--}"
+  log "BLOCKED archived at $dest; staging is stopped with its data intact. Deploy again through the Deploy workflow."
+}
+
 run_verb() {
   case $VERB in
     deploy) cmd_deploy;; rollback) cmd_rollback;; staging-start) cmd_staging_start;; staging-stop) cmd_staging_stop;;
@@ -711,11 +900,12 @@ run_verb() {
 # ---------------------------------------------------------------- entry
 
 main() {
-  (($# >= 1 && $# <= 3)) || die 'usage: porisrom-deploy-entrypoint <staging|production> [adopt-record]' 64
+  (($# >= 1 && $# <= 3)) || die 'usage: porisrom-deploy-entrypoint <staging|production> [adopt-record|recover-blocked]' 64
   setup_context "$1"
   [[ $EUID -eq 0 ]] || die 'must run as root through the approved sudo rule' 77
 
   if [[ ${2:-} == adopt-record && $# -eq 2 ]]; then cmd_adopt_record; return; fi
+  if [[ ${2:-} == recover-blocked && $# -eq 2 ]]; then cmd_recover_blocked; return; fi
 
   if [[ ${2:-} == --worker && $# -eq 3 ]]; then
     # Detached worker started by the front half below; it alone touches Docker.

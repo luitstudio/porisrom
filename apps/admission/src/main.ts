@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createServer } from "node:https";
 import { readFileSync } from "node:fs";
+import type { TLSSocket } from "node:tls";
 import { createPrismaClient, Prisma } from "@porisrom/database";
 import { validateBackupArtifactProof, verifyBackupArtifactProof } from "@porisrom/shared-types";
 
@@ -45,14 +46,29 @@ async function admit(fingerprint: string, input: unknown) {
   throw lastError;
 }
 
-// Readiness is the sole unauthenticated route. Keep requesting client
-// certificates, but allow its local TLS probe to finish the handshake; POST
-// admission still requires an authorized mTLS peer in workloadFingerprint.
-const server = createServer({ key: readFileSync(required("ADMISSION_TLS_KEY_FILE")), cert: readFileSync(required("ADMISSION_TLS_CERT_FILE")), ca: readFileSync(required("ADMISSION_TLS_CLIENT_CA_FILE")), requestCert: true, rejectUnauthorized: false, minVersion: "TLSv1.3" }, async (request, response) => {
-  if (request.method === "GET" && request.url === "/health/ready") { response.writeHead(200); response.end("ok"); return; }
-  if (request.method !== "POST" || request.url !== "/v1/capture-verifications") return fail(response, 404, "Not found");
-  try { const result = await admit(workloadFingerprint(request), await json(request)); response.writeHead(201, { "content-type": "application/json" }); response.end(JSON.stringify(result)); }
-  catch (error) { fail(response, 403, error instanceof Error ? error.message : "Admission refused"); }
+// Startup reads every TLS file through the real server constructor, then proves the restricted admission role can
+// reach the database BEFORE listening, so a wrong mount, permission, key/certificate pair or credential fails the
+// container at start instead of on the first backup admission. Messages name the failing step, never a value.
+async function start() {
+  const tls = { key: readFileSync(required("ADMISSION_TLS_KEY_FILE")), cert: readFileSync(required("ADMISSION_TLS_CERT_FILE")), ca: readFileSync(required("ADMISSION_TLS_CLIENT_CA_FILE")) };
+  // Readiness and the mTLS check are the only unauthenticated routes. Keep requesting client certificates, but allow
+  // the local TLS probe to finish the handshake; POST admission still requires an authorized mTLS peer.
+  const server = createServer({ ...tls, requestCert: true, rejectUnauthorized: false, minVersion: "TLSv1.3" }, async (request, response) => {
+    if (request.method === "GET" && request.url === "/health/ready") { response.writeHead(200); response.end("ok"); return; }
+    // Lets the verifier prove, at its own startup, the complete trust chain in both directions (server CA + SAN on its
+    // side, client CA here). Answers only authorized/unauthorized; reveals nothing else.
+    if (request.method === "GET" && request.url === "/health/mtls") { response.writeHead((request.socket as TLSSocket).authorized ? 200 : 403); response.end(); return; }
+    if (request.method !== "POST" || request.url !== "/v1/capture-verifications") return fail(response, 404, "Not found");
+    try { const result = await admit(workloadFingerprint(request), await json(request)); response.writeHead(201, { "content-type": "application/json" }); response.end(JSON.stringify(result)); }
+    catch (error) { fail(response, 403, error instanceof Error ? error.message : "Admission refused"); }
+  });
+  await db.$queryRaw(Prisma.sql`SELECT 1`).catch((error: unknown) => { throw new Error(`database check through ADMISSION_DATABASE_URL failed: ${error instanceof Error ? error.message.split("\n")[0] : "unknown error"}`); });
+  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(port, host, () => resolve()); });
+  console.log(`porisrom-admission: ready on ${host}:${port}`);
+  process.on("SIGTERM", () => server.close(() => db.$disconnect().finally(() => process.exit(0))));
+}
+start().catch(async (error: unknown) => {
+  console.error(`porisrom-admission: startup failed: ${error instanceof Error ? error.message : "unknown error"}`);
+  await db.$disconnect().catch(() => undefined);
+  process.exit(1);
 });
-server.listen(port, host);
-process.on("SIGTERM", () => server.close(() => db.$disconnect().finally(() => process.exit(0))));

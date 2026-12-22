@@ -1,3 +1,4 @@
+import { writeFileSync } from "node:fs";
 import { Prisma, createPrismaClient } from "@porisrom/database";
 
 const required = (name: string) => {
@@ -40,10 +41,18 @@ async function processOne() {
 }
 
 async function main() {
+  // Ready (healthcheck file + one log line) only after the first real claim through the restricted finalizer role
+  // answered, so a wrong credential or missing grant fails the container at start, not later.
+  let ready = false;
   for (;;) {
     const processed = await processOne();
+    if (!ready) {
+      ready = true;
+      if (process.env.FINALIZER_READY_FILE) writeFileSync(process.env.FINALIZER_READY_FILE, "ready\n", { mode: 0o600 });
+      console.log("porisrom-finalizer: ready");
+    }
     if (!processed) await delay(pollMs);
   }
 }
-main().catch(async error => { console.error(error instanceof Error ? error.message : "finalizer failed"); await db.$disconnect(); process.exit(1); });
+main().catch(async error => { console.error(`porisrom-finalizer: ${error instanceof Error ? error.message.split("\n")[0] : "finalizer failed"}`); await db.$disconnect(); process.exit(1); });
 process.on("SIGTERM", () => db.$disconnect().finally(() => process.exit(0)));

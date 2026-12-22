@@ -1,5 +1,6 @@
 import { request } from "node:https";
 import { readFileSync } from "node:fs";
+import { createSecureContext } from "node:tls";
 import type { ArtifactVerificationBinding, ArtifactVerificationProof } from "../../backend/src/storage-maintenance/backup-artifact-verifier.engine";
 
 export type AdmissionClientConfig = { endpoint: string; tlsKeyFile: string; tlsCertFile: string; tlsCaFile: string; tlsServerName?: string };
@@ -13,6 +14,27 @@ export class ArtifactVerifierAdmissionWorker {
     if (env.VERIFIER_ARTIFACT_DATABASE_URL) throw new Error("Verifier must not be configured with an admission database credential");
     const url = new URL(endpoint); if (url.protocol !== "https:" || url.pathname !== "/v1/capture-verifications") throw new Error("ADMISSION_ENDPOINT must be the HTTPS capture-admission endpoint");
     return new ArtifactVerifierAdmissionWorker({ endpoint, tlsKeyFile, tlsCertFile, tlsCaFile, tlsServerName: env.ADMISSION_TLS_SERVER_NAME });
+  }
+  /** Startup proof of the mTLS path: TLS material parses as a matching pair, and admission (server CA + SAN checked here)
+   * accepts this client certificate (client CA checked there) on its /health/mtls route. Retries briefly while admission starts. */
+  async checkReadiness(attempts = 5, delayMs = 2000) {
+    const key = readFileSync(this.config.tlsKeyFile), cert = readFileSync(this.config.tlsCertFile), ca = readFileSync(this.config.tlsCaFile);
+    createSecureContext({ key, cert, ca, minVersion: "TLSv1.3" });
+    const url = new URL("/health/mtls", new URL(this.config.endpoint).origin);
+    let last: unknown;
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+      try {
+        const status = await new Promise<number>((resolve, reject) => {
+          const req = request(url, { method: "GET", servername: this.config.tlsServerName, key, cert, ca, minVersion: "TLSv1.3", timeout: 5000 }, response => { response.resume(); resolve(response.statusCode ?? 0); });
+          req.on("timeout", () => req.destroy(new Error("timed out"))); req.on("error", reject); req.end();
+        });
+        if (status === 200) return;
+        last = new Error(`admission did not authorize the verifier client certificate (HTTP ${status})`);
+        if (status === 403) break;
+      } catch (error) { last = error; }
+      if (attempt < attempts) await new Promise(resolve => setTimeout(resolve, delayMs));
+    }
+    throw new Error(`mTLS readiness check against admission failed: ${last instanceof Error ? last.message : "unknown error"}`);
   }
   async admitVerified(proof: ArtifactVerificationProof) {
     const endpoint = new URL(this.config.endpoint); const body = JSON.stringify(proof);

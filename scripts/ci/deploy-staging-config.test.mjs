@@ -185,3 +185,44 @@ test("static contract: staging-only writes, no production writes, no secret on a
   assert.doesNotMatch(s, /PASSWORD[^\n]*\|\s*(docker|psql)\b.*-c |psql[^\n]*PASSWORD=/);
   assert.doesNotMatch(s, /production\.env.*(cp|install|cat)\b[^\n]*staging/);
 });
+
+test("check + normalize-secret-paths: manual delivery copies are rejected, then repointed only when byte-identical (staging incident 2026-12-22)", { skip: !hasBash }, () => {
+  const d = sandbox();
+  try {
+    assert.equal(run(d, "configure").status, 0);
+    const env = `${d}/etc/porisrom/staging.env`, rt = `${d}/etc/porisrom/staging-pki/runtime`, copies = `${d}/etc/porisrom/staging-pki/compose-secrets`;
+    // the operator's manual workaround: identical copies and staging.env pointing at them
+    mkdirSync(copies, { recursive: true });
+    let text = readFileSync(env, "utf8");
+    for (const [key, file] of [["ADMISSION_TLS_KEY_FILE", "admission.key"], ["VERIFIER_TLS_KEY_FILE", "verifier-client.key"], ["VERIFIER_SIGNING_KEY_FILE", "verifier-signing.key"]]) {
+      writeFileSync(`${copies}/${file}`, readFileSync(`${rt}/${file}`));
+      text = text.replace(new RegExp(`^${key}=.*$`, "m"), `${key}=/etc/porisrom/staging-pki/compose-secrets/${file}`);
+    }
+    writeFileSync(env, text);
+    const rejected = run(d, "check");
+    assert.equal(rejected.status, 1);
+    for (const key of ["ADMISSION_TLS_KEY_FILE", "VERIFIER_TLS_KEY_FILE", "VERIFIER_SIGNING_KEY_FILE"]) assert.match(out(rejected), new RegExp(`${key} must name the canonical /etc/porisrom/staging-pki/runtime/`));
+    const before = kv(d), backups = () => readdirSync(`${d}/etc/porisrom`).filter((f) => f.startsWith("staging.env.bak-")).length, n = backups();
+    const fixed = run(d, "normalize-secret-paths");
+    assert.equal(fixed.status, 0, out(fixed));
+    assert.match(out(fixed), /normalize  ADMISSION_TLS_KEY_FILE -> canonical \/etc\/porisrom\/staging-pki\/runtime\/admission\.key \(identical content\)/);
+    assert.match(out(fixed), /CHECK OK/);
+    assert.match(out(fixed), /no longer referenced .*compose-secrets\/admission\.key/);
+    const after = kv(d);
+    assert.equal(after.ADMISSION_TLS_KEY_FILE, "/etc/porisrom/staging-pki/runtime/admission.key");
+    assert.equal(after.VERIFIER_SIGNING_KEY_FILE, "/etc/porisrom/staging-pki/runtime/verifier-signing.key");
+    for (const [k, v] of Object.entries(before)) if (!/_FILE$/.test(k)) assert.equal(after[k], v, `${k} unchanged`);
+    assert.equal(backups(), n + 1, "one backup of the previous file");
+    assert.doesNotMatch(out(fixed), /canary|[0-9a-f]{32}/, "no value printed");
+    const again = run(d, "normalize-secret-paths");
+    assert.equal(again.status, 0, out(again)); assert.match(out(again), /nothing to add/); assert.equal(backups(), n + 1, "idempotent");
+    // a copy that differs from the canonical file (a silent key change) is refused and nothing is written
+    writeFileSync(`${copies}/admission.key`, "different key material\n");
+    writeFileSync(env, readFileSync(env, "utf8").replace(/^ADMISSION_TLS_KEY_FILE=.*$/m, "ADMISSION_TLS_KEY_FILE=/etc/porisrom/staging-pki/compose-secrets/admission.key"));
+    const envHash = sha(env);
+    const refused = run(d, "normalize-secret-paths");
+    assert.equal(refused.status, 1);
+    assert.match(out(refused), /not byte-identical to the canonical/);
+    assert.equal(sha(env), envHash, "staging.env unchanged on refusal");
+  } finally { rmSync(d, { recursive: true, force: true }); }
+});
