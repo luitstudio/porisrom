@@ -104,7 +104,8 @@ const gate = (runs, jobsByRun) => verifyCiGate({
 });
 
 test("CI gate passes only when every required job succeeded for the exact commit", async () => {
-  assert.equal(REQUIRED_CI_JOBS.length, 14);
+  assert.equal(REQUIRED_CI_JOBS.length, 15);
+  assert.ok(REQUIRED_CI_JOBS.includes("Deployment lifecycle integration"), "publishing requires the deployment lifecycle integration test");
   const result = await gate([run(7)], { 7: jobs() });
   assert.equal(result.ok, true);
   assert.equal(result.runId, 7);

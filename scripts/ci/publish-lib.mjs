@@ -126,7 +126,7 @@ export function renderImageEnv(manifest) {
 
 export const REQUIRED_CI_JOBS = [
   "CI plan", "verify", "Storage maintenance integration", "Backup verifier security integration", "Backup capture shell harness",
-  "Dependency security (production gate)", "CI result", ...TARGETS.map((t) => `Image build (${t})`),
+  "Dependency security (production gate)", "Deployment lifecycle integration", "CI result", ...TARGETS.map((t) => `Image build (${t})`),
 ];
 
 /**

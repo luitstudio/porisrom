@@ -70,7 +70,7 @@ try {
   rmSync(out, { recursive: true, force: true }); mkdirSync(out, { recursive: true });
   startHost("porisrom-it-host-a");
   results.push(phase("porisrom-it-host-a", "prepare"));
-  results.push(phase("porisrom-it-host-a", args["old-tag"] ? "baseline-and-upgrade" : "upgrade-only"));
+  results.push(phase("porisrom-it-host-a", args["old-tag"] ? "baseline-and-upgrade" : "ci-upgrade"));
   console.log("\n##### porisrom-it-host-a: host reboot (Docker daemon restart)");
   docker(["restart", "porisrom-it-host-a"], { capture: true }); waitDaemon("porisrom-it-host-a");
   results.push(phase("porisrom-it-host-a", "after-reboot"));

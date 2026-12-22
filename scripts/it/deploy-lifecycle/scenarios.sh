@@ -3,6 +3,8 @@
 #   scenarios.sh baseline-and-upgrade   phase A (release c6327e0 code reproduces the staging failures, including the
 #                                       operator's manual workaround) then phase B (candidate code on that same,
 #                                       populated installation: recovery, deploys, rotation, permissions, restarts)
+#   scenarios.sh ci-upgrade             phase A without baseline images (a genuine blocked failure from the candidate
+#                                       code plus the manual-copy state), then phase B
 #   scenarios.sh fresh                  phase C: candidate code on an empty host (empty volumes) and a repeat deploy
 # Environment: OLD_SHA NEW_SHA (40 hex) and /it/images.env.old /it/images.env.new prepared by publish_images.
 set -Eeuo pipefail
@@ -48,6 +50,28 @@ phase_a() {
   check 'A3 ROOT CAUSE: the reused container still mounts the root-only original key' sh -c "docker inspect --format '{{range .Mounts}}{{.Destination}}={{.Source}} {{end}}' $a3 | grep -q '/run/secrets/admission_tls_key=$PKI/runtime/admission.key'"
   check 'A3 ROOT CAUSE: admission exits 1 with the same EACCES' sh -c "test \"\$(docker inspect --format '{{.State.ExitCode}}' $a3)\" = 1 && docker logs --tail 20 $a3 2>&1 | grep -q 'EACCES: permission denied'"
   check 'A3 the config hash is unchanged although the secret file path changed' test "$(docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$a3")" = "$(stg config --hash admission | awk '{print $2}')"
+}
+
+# CI variant of phase A (no baseline images): a GENUINE blocked failure produced by the candidate code (wrong admission
+# database credential, so admission exits at its startup database check), then the operator's manual-copy workaround.
+phase_a_ci() {
+  say 'A (CI). Candidate code: fresh initialization, a blocked failed deployment and the manual-copy workaround state'
+  install_tooling "$IT/new"
+  make_bundle "$IT/new" "$NEW_SHA" "$RUN" "$IT/images.env.new" "$IT/b-ci0"
+  init_staging "$IT/new" "$IT/b-ci0" && ok 'A0 staging initialized (schema, roles, taxonomy, db-apply, adopt-record)' || { bad 'A0 staging initialization'; return 1; }
+  cp -p /etc/porisrom/staging.env "$IT/staging.env.good"
+  sed -i -E 's#^(ADMISSION_DATABASE_URL=postgresql://porisrom_admission_runtime:)[A-Za-z0-9]+@#\1wrongwrongwrongwrongwrongwrongwrong1@#' /etc/porisrom/staging.env
+  ep "$IT/b-ci0" deploy-ci-blocked
+  check 'A1 a failed first deployment blocks (exit 30, failed_blocked, zero migrations)' test "$LAST_RC/$(history_last .status)/$(history_last .migrations_applied)" = 30/failed_blocked/0
+  cp -p "$IT/staging.env.good" /etc/porisrom/staging.env
+  local d=$PKI/compose-secrets item key name
+  install -d -o root -g root -m 0700 "$d"
+  for item in ADMISSION_TLS_KEY_FILE:admission.key VERIFIER_TLS_KEY_FILE:verifier-client.key VERIFIER_SIGNING_KEY_FILE:verifier-signing.key; do
+    key=${item%%:*}; name=${item#*:}; install -o root -g 1000 -m 0440 "$PKI/runtime/$name" "$d/$name"
+    sed -i "s#^$key=.*#$key=$d/$name#" /etc/porisrom/staging.env
+  done
+  ep "$IT/b-ci0" deploy-with-copies
+  check 'A2 while BLOCKED nothing runs (exit 75)' test "$LAST_RC" = 75
 }
 
 phase_b() {
@@ -196,7 +220,7 @@ case ${1:-} in
            if [[ -n ${OLD_TAG:-} ]]; then publish_images "$OLD_TAG" "$IT/images.env.old"; fi; publish_images "$NEW_TAG" "$IT/images.env.new";;
   baseline-and-upgrade) phase_a || true; phase_b; summary;;
   after-reboot) phase_b_after_reboot; summary;;
-  upgrade-only) phase_b; summary;;
+  ci-upgrade) phase_a_ci || true; phase_b; summary;;
   fresh) phase_c; summary;;
-  *) echo "usage: $0 prepare|baseline-and-upgrade|after-reboot|fresh" >&2; exit 64;;
+  *) echo "usage: $0 prepare|baseline-and-upgrade|ci-upgrade|after-reboot|fresh" >&2; exit 64;;
 esac
