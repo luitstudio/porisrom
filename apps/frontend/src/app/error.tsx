@@ -6,7 +6,7 @@ import { AlertTriangle, Home, RefreshCw } from "lucide-react";
 import { BrandLogo } from "@/components/common/brand-logo";
 import { Button } from "@/components/ui/button";
 
-export default function ErrorPage({ reset }: { reset: () => void }) {
+export default function ErrorPage({ retry }: { retry: () => void }) {
   return (
     <main className="flex min-h-screen w-full min-w-0 items-center justify-center overflow-x-clip bg-background px-4 py-10">
       <section className="w-full max-w-md rounded-3xl border border-border bg-card p-5 text-center shadow-sm min-[375px]:p-6 sm:p-8">
@@ -22,7 +22,7 @@ export default function ErrorPage({ reset }: { reset: () => void }) {
           continues.
         </p>
         <div className="mt-6 grid grid-cols-1 gap-3 min-[375px]:grid-cols-2">
-          <Button onClick={reset} className="min-h-11 w-full">
+          <Button onClick={retry} className="min-h-11 w-full">
             <RefreshCw className="size-4" aria-hidden="true" />
             Try again
           </Button>

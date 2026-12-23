@@ -1,14 +1,14 @@
 import Link from "next/link";
 import type { Metadata } from "next";
 
-import { auth } from "@/auth";
+import { FreelancerCard, type FreelancerSearchItem } from "@/components/discovery/freelancer-card";
 import { FreelancerDiscoveryError } from "@/components/discovery/freelancer-discovery-error";
 import { FreelancerDiscoveryTransition } from "@/components/discovery/freelancer-discovery-transition";
 import { Footer } from "@/components/layout/footer";
 import { Navbar } from "@/components/layout/navbar";
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { ASSAM_DISTRICTS } from "@/lib/assam-districts";
 import { backendFetch } from "@/lib/backend-api";
+import { fetchAsViewer, getViewer } from "@/lib/viewer";
 
 const LAUNCH_STATE = "Assam";
 
@@ -23,20 +23,6 @@ const RATING_OPTIONS = ["5", "4", "3", "2", "1"];
 type Category = { id: string; name: string; slug: string };
 type Skill = { id: string; name: string; categoryId: string | null };
 
-type FreelancerSearchItem = {
-  id: string;
-  bio: string | null;
-  profilePhotoUrl: string | null;
-  state: string | null;
-  district: string | null;
-  experienceLevel: string | null;
-  isBadgeVerified: boolean;
-  ratingAvg: number;
-  ratingCount: number;
-  user: { name: string };
-  categories: { category: Category }[];
-};
-
 type SearchResult = {
   items: FreelancerSearchItem[];
   page: number;
@@ -50,16 +36,6 @@ function buildQueryString(params: Record<string, string | undefined>) {
     if (value) query.set(key, value);
   }
   return query.toString();
-}
-
-function initialsFor(name: string) {
-  return name
-    .trim()
-    .split(/\s+/)
-    .slice(0, 2)
-    .map((part) => part[0])
-    .join("")
-    .toUpperCase() || "P";
 }
 
 export default async function FreelancersPage({
@@ -78,11 +54,11 @@ export default async function FreelancersPage({
   const verifiedOnly = params.verifiedOnly === "true";
   const page = typeof params.page === "string" ? Number(params.page) || 1 : 1;
 
-  const session = await auth();
+  const isAuthenticated = (await getViewer()) !== null;
   const [categories, skills, result] = await Promise.all([
     backendFetch<Category[]>("/categories").catch(() => null),
     backendFetch<Skill[]>("/skills").catch(() => null),
-    backendFetch<SearchResult>(
+    fetchAsViewer<SearchResult>(
       `/search/freelancers?${buildQueryString({
         keyword,
         categoryId,
@@ -94,14 +70,12 @@ export default async function FreelancersPage({
         verifiedOnly: verifiedOnly ? "true" : undefined,
         page: String(page),
         pageSize: "12",
-      })}`, { accessToken: session?.accessToken }
+      })}`
     ).catch(() => null),
   ]);
 
   if (!categories || !skills || !result) {
-    return <FreelancerDiscoveryError isAuthenticated={Boolean(
-      session?.user?.id && session.accessToken && !session.error
-    )} />;
+    return <FreelancerDiscoveryError isAuthenticated={isAuthenticated} />;
   }
 
   const totalPages = Math.max(1, Math.ceil(result.total / result.pageSize));
@@ -128,9 +102,6 @@ export default async function FreelancersPage({
       verifiedOnly: verifiedOnly ? "true" : undefined,
       page: String(nextPage),
     })}`;
-  const isAuthenticated = Boolean(
-    session?.user?.id && session.accessToken && !session.error
-  );
 
   return (
     <div className="flex flex-1 flex-col">
@@ -138,18 +109,19 @@ export default async function FreelancersPage({
 
       <main className="mx-auto w-full max-w-6xl flex-1 px-5 pt-28 pb-16 sm:px-8 sm:pt-32">
         <FreelancerDiscoveryTransition>
-          <h1 className="font-display text-3xl font-semibold text-foreground">Find Freelancers</h1>
+          <h1 className="text-3xl font-semibold tracking-tight text-foreground">Find freelancers</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            {result.total} freelancer{result.total === 1 ? "" : "s"} found
+            {result.total} approved freelancer{result.total === 1 ? "" : "s"} in {LAUNCH_STATE}
           </p>
 
-        <form data-discovery-form className="mt-6 grid grid-cols-1 gap-3 min-[430px]:grid-cols-2 md:grid-cols-4 lg:grid-cols-8" method="get">
+        <form data-discovery-form className="mt-6 grid grid-cols-2 gap-3 md:grid-cols-4" method="get">
           <input
             type="search"
             name="keyword"
             defaultValue={keyword ?? ""}
             placeholder="Name, skill, or service"
-            className="h-11 min-w-0 rounded-lg border border-input bg-transparent px-3 text-base text-foreground min-[430px]:col-span-2 md:col-span-2 md:text-sm lg:col-span-1"
+            aria-label="Search freelancers"
+            className="col-span-2 h-11 min-w-0 rounded-lg border border-input bg-transparent px-3 text-base text-foreground md:col-span-1 md:text-sm"
           />
           <select
             name="categoryId"
@@ -222,7 +194,7 @@ export default async function FreelancersPage({
           </label>
           <button
             type="submit"
-            className="h-11 w-full rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground hover:bg-primary/90"
+            className="col-span-2 h-11 w-full rounded-lg bg-primary md:col-span-1 px-4 text-sm font-medium text-primary-foreground hover:bg-primary/90"
           >
             Apply filters
           </button>
@@ -242,62 +214,20 @@ export default async function FreelancersPage({
         )}
 
         <div className="mt-8 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          {result.items.map((item) => (
-            <Link
-              key={item.id}
-              href={`/freelancers/${item.id}`}
-              className="min-w-0 rounded-2xl border border-border bg-card p-4 transition-colors hover:border-primary/40 sm:p-5"
-            >
-              <div className="flex items-start gap-3">
-                <Avatar className="size-12">
-                  {item.profilePhotoUrl && <AvatarImage src={item.profilePhotoUrl} alt="" />}
-                  <AvatarFallback className="bg-accent text-sm font-semibold text-accent-foreground">
-                    {initialsFor(item.user.name)}
-                  </AvatarFallback>
-                </Avatar>
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <h2 className="min-w-0 break-words font-semibold text-foreground">{item.user.name}</h2>
-                    {item.isBadgeVerified && (
-                      <span className="shrink-0 rounded-full bg-primary/10 px-2 py-0.5 text-xs font-medium text-primary">
-                        Verified
-                      </span>
-                    )}
-                  </div>
-                  {(item.district || item.state) && (
-                    <p className="mt-1 text-xs text-muted-foreground">
-                      {[item.district, item.state].filter(Boolean).join(", ")}
-                    </p>
-                  )}
-                </div>
-              </div>
-              {item.bio && (
-                <p className="mt-2 line-clamp-2 text-sm text-muted-foreground">{item.bio}</p>
-              )}
-              {item.categories.length > 0 && (
-                <div className="mt-3 flex flex-wrap gap-1.5">
-                  {item.categories.map((c) => (
-                    <span
-                      key={c.category.id}
-                      className="rounded-full bg-accent px-2.5 py-1 text-xs text-accent-foreground"
-                    >
-                      {c.category.name}
-                    </span>
-                  ))}
-                </div>
-              )}
-            </Link>
-          ))}
+          {result.items.map((item) => <FreelancerCard key={item.id} item={item} />)}
           {result.items.length === 0 && (
-            <div className="col-span-full rounded-2xl border border-border bg-card p-8 text-center">
-              <p className="text-sm text-muted-foreground">No freelancers match these filters yet.</p>
-              <Link
-                data-discovery-navigation
-                href="/freelancers"
-                className="mt-4 inline-flex h-10 items-center rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground hover:bg-primary/90"
-              >
-                Clear filters and view all
-              </Link>
+            <div className="col-span-full rounded-2xl border border-dashed border-border px-6 py-14 text-center">
+              <h2 className="text-lg font-semibold text-foreground">{hasActiveFilters ? "No freelancers match these filters" : "No freelancers are listed yet"}</h2>
+              <p className="mx-auto mt-2 max-w-md text-sm leading-6 text-muted-foreground">
+                {hasActiveFilters
+                  ? "Try a broader search, or remove a filter to see more people."
+                  : "Profiles appear here once they’ve been reviewed and approved. Please check back soon."}
+              </p>
+              {hasActiveFilters && (
+                <Link data-discovery-navigation href="/freelancers" className="mt-6 inline-flex min-h-11 items-center rounded-xl bg-primary px-5 text-sm font-medium text-primary-foreground outline-none hover:bg-primary/90 focus-visible:ring-3 focus-visible:ring-ring/50">
+                  Clear filters
+                </Link>
+              )}
             </div>
           )}
         </div>

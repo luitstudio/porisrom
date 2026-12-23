@@ -1,25 +1,25 @@
-import { IsBoolean, IsIn, IsOptional, IsString, MinLength } from "class-validator";
+import { IsString, MaxLength, MinLength } from "class-validator";
 
 export class GoogleAuthDto {
   @IsString()
   @MinLength(1)
   idToken!: string;
+}
 
-  @IsOptional()
+/** Connects a verified Google identity to an existing password account during sign-in. */
+export class GoogleConnectDto {
   @IsString()
-  signupIntent?: string;
+  @MinLength(1)
+  @MaxLength(2048)
+  challenge!: string;
+
+  @IsString()
+  @MinLength(1)
+  password!: string;
 }
 
 export class GoogleLinkDto extends GoogleAuthDto {
   @IsString()
   @MinLength(1)
   linkIntentNonce!: string;
-}
-
-export class GoogleSignupIntentDto {
-  @IsIn(["freelancer", "client"])
-  role!: "freelancer" | "client";
-
-  @IsBoolean()
-  acceptedTerms!: boolean;
 }

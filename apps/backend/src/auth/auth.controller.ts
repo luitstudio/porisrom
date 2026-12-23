@@ -16,7 +16,8 @@ import { CurrentUser, type CurrentUserPayload } from "./decorators/current-user.
 import { LoginDto } from "./dto/login.dto";
 import { RefreshDto } from "./dto/refresh.dto";
 import { SignupDto } from "./dto/signup.dto";
-import { GoogleAuthDto, GoogleLinkDto, GoogleSignupIntentDto } from "./dto/google-auth.dto";
+import { ActivateAccountDto } from "./dto/activate-account.dto";
+import { GoogleAuthDto, GoogleConnectDto, GoogleLinkDto } from "./dto/google-auth.dto";
 import { AuthRateLimitGuard } from "./guards/auth-rate-limit.guard";
 import { JwtAuthGuard } from "./guards/jwt-auth.guard";
 
@@ -44,11 +45,11 @@ export class AuthController {
     return result;
   }
 
-  @Post("google/signup-intent")
+  @Post("activate")
   @HttpCode(200)
-  @UseGuards(AuthRateLimitGuard)
-  googleSignupIntent(@Body() dto: GoogleSignupIntentDto) {
-    return this.authService.createGoogleSignupIntent(dto);
+  @UseGuards(JwtAuthGuard)
+  activate(@CurrentUser() user: CurrentUserPayload, @Body() dto: ActivateAccountDto) {
+    return this.authService.activateAccount(user.userId, dto);
   }
 
   @Post("google")
@@ -56,6 +57,15 @@ export class AuthController {
   @UseGuards(AuthRateLimitGuard)
   async google(@Body() dto: GoogleAuthDto, @Res({ passthrough: true }) res: Response) {
     const result = await this.authService.googleAuthenticate(dto);
+    this.setAuthCookies(res, result);
+    return result;
+  }
+
+  @Post("google/connect")
+  @HttpCode(200)
+  @UseGuards(AuthRateLimitGuard)
+  async connectGoogle(@Body() dto: GoogleConnectDto, @Res({ passthrough: true }) res: Response) {
+    const result = await this.authService.connectGoogleWithPassword(dto);
     this.setAuthCookies(res, result);
     return result;
   }

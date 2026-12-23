@@ -5,10 +5,8 @@ import { classifyGoogleExchangeFailure, googleDiagnosticLogPayload } from "@/lib
 
 describe("Google OAuth diagnostics", () => {
   it.each([
-    [new BackendApiError(409, "Google account is not linked. Sign in with your password and link it from Settings."), "password_account_link_required"],
+    [new BackendApiError(409, "Google account is not linked"), "password_account_link_required"],
     [new BackendApiError(401, "Invalid Google identity token"), "invalid_or_unverified_google_identity"],
-    [new BackendApiError(401, "Invalid or expired Google signup intent"), "missing_or_expired_signup_consent"],
-    [new BackendApiError(403, "Complete Google signup from the registration form"), "missing_or_expired_signup_consent"],
     [new BackendApiError(403, "Account is not active"), "inactive_account"],
     [new BackendApiError(429, "Too many requests"), "rate_limited"],
     [new BackendApiError(503, "provider response containing a token must not be logged"), "backend_server_failure"],

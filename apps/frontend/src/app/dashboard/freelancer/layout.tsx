@@ -1,10 +1,10 @@
 import { redirect } from "next/navigation";
 
-import { FreelancerDashboardGateError } from "@/components/dashboard/freelancer/dashboard-gate-error";
+import { DashboardGateError } from "@/components/dashboard/dashboard-gate-error";
 import { FreelancerSidebar } from "@/components/dashboard/freelancer/sidebar";
 import { MobileTabBar } from "@/components/dashboard/freelancer/mobile-tab-bar";
 import { CurrentUserGateUnavailableError } from "@/lib/bounded-current-user";
-import { getFreelancerDashboardGate } from "@/lib/freelancer-dashboard-user";
+import { getDashboardGate } from "@/lib/dashboard-user";
 import styles from "./freelancer-shell.module.css";
 
 export default async function FreelancerDashboardLayout({
@@ -14,9 +14,9 @@ export default async function FreelancerDashboardLayout({
 }) {
   let gate;
   try {
-    gate = await getFreelancerDashboardGate();
+    gate = await getDashboardGate();
   } catch (error) {
-    if (error instanceof CurrentUserGateUnavailableError) return <FreelancerDashboardGateError />;
+    if (error instanceof CurrentUserGateUnavailableError) return <DashboardGateError />;
     throw error;
   }
   const { user, accessToken } = gate;

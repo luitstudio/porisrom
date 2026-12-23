@@ -1,7 +1,6 @@
-import Link from "next/link";
 import type { Metadata } from "next";
 
-import { AuthScreen } from "@/components/auth/auth-screen";
+import { AuthShell } from "@/components/auth/auth-shell";
 import { Button } from "@/components/ui/button";
 
 const SUPPORT_EMAIL = "support@porisrom.com";
@@ -12,21 +11,17 @@ export const metadata: Metadata = {
 
 export default function ForgotPasswordPage() {
   return (
-    <AuthScreen
+    <AuthShell
       title="Recover your account"
-      description="For the V1 pilot, account recovery is handled by the Porisrom support team after identity verification. Support will not confirm whether an account exists until verification is complete."
-      footer={
-        <>
-          Remembered it after all?{" "}
-          <Link href="/auth/login" className="font-medium text-primary hover:underline">
-            Log in
-          </Link>
-        </>
-      }
+      description="Our support team resets passwords after identity verification. Until then, support will not confirm whether an account exists."
     >
-      <Button render={<a href={`mailto:${SUPPORT_EMAIL}?subject=Account%20recovery`} />} nativeButton={false} size="lg" className="h-13 w-full justify-center rounded-full text-base">
-        Contact verified support
+      <Button render={<a href={`mailto:${SUPPORT_EMAIL}?subject=Account%20recovery`} />} nativeButton={false} className="h-12 w-full rounded-xl text-base">
+        Email support
       </Button>
-    </AuthScreen>
+      <p className="mt-6 text-sm text-muted-foreground">
+        Remembered it?{" "}
+        <a href="/auth/login" className="rounded font-medium text-foreground underline underline-offset-4 outline-none hover:text-primary focus-visible:ring-3 focus-visible:ring-ring/50">Log in</a>
+      </p>
+    </AuthShell>
   );
 }

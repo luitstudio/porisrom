@@ -6,7 +6,7 @@ import {
 } from "@nestjs/common";
 import type { ReviewDirection } from "@porisrom/database";
 
-import { assertMarketplaceWritable } from "../marketplace-access";
+import { assertMarketplaceWritable, blockedCounterparts } from "../marketplace-access";
 import { PrismaService } from "../prisma/prisma.service";
 import type { CreateReviewDto } from "./dto/create-review.dto";
 
@@ -91,31 +91,33 @@ export class ReviewsService {
     });
   }
 
-  async listForFreelancer(freelancerProfileId: string) {
+  async listForFreelancer(freelancerProfileId: string, viewerId?: string) {
+    const hidden = await blockedCounterparts(this.prisma.db, viewerId);
     const profile = await this.prisma.db.freelancerProfile.findFirst({
-      where: { id: freelancerProfileId, verificationStatus: "approved", user: { role: "freelancer", status: "active" } },
+      where: { id: freelancerProfileId, verificationStatus: "approved", user: { role: "freelancer", status: "active" }, ...(hidden.length ? { userId: { notIn: hidden } } : {}) },
       select: { userId: true },
     });
     if (!profile) {
       throw new NotFoundException("Freelancer profile not found");
     }
     return this.prisma.db.review.findMany({
-      where: { targetId: profile.userId, direction: "client_to_freelancer" },
+      where: { targetId: profile.userId, direction: "client_to_freelancer", ...(hidden.length ? { authorId: { notIn: hidden } } : {}) },
       select: PUBLIC_REVIEW_SELECT,
       orderBy: { createdAt: "desc" },
     });
   }
 
-  async listForCompany(companyProfileId: string) {
+  async listForCompany(companyProfileId: string, viewerId?: string) {
+    const hidden = await blockedCounterparts(this.prisma.db, viewerId);
     const profile = await this.prisma.db.companyProfile.findFirst({
-      where: { id: companyProfileId, verificationStatus: "approved", user: { role: "client", status: "active" } },
+      where: { id: companyProfileId, verificationStatus: "approved", user: { role: "client", status: "active" }, ...(hidden.length ? { userId: { notIn: hidden } } : {}) },
       select: { userId: true },
     });
     if (!profile) {
       throw new NotFoundException("Company profile not found");
     }
     return this.prisma.db.review.findMany({
-      where: { targetId: profile.userId, direction: "freelancer_to_client" },
+      where: { targetId: profile.userId, direction: "freelancer_to_client", ...(hidden.length ? { authorId: { notIn: hidden } } : {}) },
       select: PUBLIC_REVIEW_SELECT,
       orderBy: { createdAt: "desc" },
     });

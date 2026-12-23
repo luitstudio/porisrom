@@ -4,7 +4,7 @@ import { AlertCircle, RotateCcw } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 
-export default function OnboardingError({ reset }: { reset: () => void }) {
+export default function OnboardingError({ retry }: { retry: () => void }) {
   return (
     <main className="flex min-h-screen items-center justify-center bg-background px-4 py-8">
       <div className="w-full max-w-md rounded-2xl border border-border bg-card p-5 text-center shadow-sm sm:p-6">
@@ -17,7 +17,7 @@ export default function OnboardingError({ reset }: { reset: () => void }) {
         <p className="mt-2 text-sm leading-6 text-muted-foreground">
           Check your connection and try loading your categories and profile setup again.
         </p>
-        <Button onClick={reset} className="mt-5 min-h-11 w-full">
+        <Button onClick={retry} className="mt-5 min-h-11 w-full">
           <RotateCcw className="size-4" />
           Try again
         </Button>

@@ -3,6 +3,8 @@ import { NextResponse, type NextRequest, type NextFetchEvent } from "next/server
 
 import { authConfig } from "@/auth.config";
 import { backendFetch } from "@/lib/backend-api";
+import { loginPath, safeReturnPath } from "@/lib/return-path";
+import { refreshPendingResponse, SESSION_PENDING_HEADER } from "@/lib/session-pending";
 import { ALLOWED_HOSTS, APEX_HOST, APP_HOST, APP_ORIGIN, PUBLIC_HOST, PUBLIC_ORIGIN, SINGLE_HOST, isAppRoute } from "@/lib/site-domains";
 
 const { auth } = NextAuth(authConfig);
@@ -20,30 +22,32 @@ const authenticatedProxy = auth(async (req) => {
   const { nextUrl } = req;
   const session = req.auth?.error === "RefreshFailed" ? null : req.auth;
   const { pathname } = nextUrl;
-  if (session?.error === "RefreshPending") return NextResponse.json({ message: "Session refresh in progress. Retry shortly." }, { status: 409, headers: { "Retry-After": "1" } });
+  if (session?.error === "RefreshPending") {
+    // Auth.js endpoints answer for themselves; blocking them would report a signed-in browser as signed out.
+    if (pathname.startsWith("/api/auth/")) return NextResponse.next({ headers: { [SESSION_PENDING_HEADER]: "1" } });
+    return refreshPendingResponse(req);
+  }
 
   // The linking completion handler must clear its intent cookie and report the
   // result before normal authenticated auth-page redirects apply.
-  const isAuthPage = pathname.startsWith("/auth") && pathname !== "/auth/google-link-result";
+  const isAuthPage = pathname.startsWith("/auth") && pathname !== "/auth/google-link-result" && pathname !== "/auth/exit";
   const isOnboardingPage = pathname.startsWith("/onboarding");
   const isDashboardPage = pathname.startsWith("/dashboard");
 
   if (!session?.user) {
     if (isDashboardPage || isOnboardingPage) {
-      const loginUrl = new URL("/auth/login", nextUrl);
-      loginUrl.searchParams.set("from", pathname);
-      return NextResponse.redirect(loginUrl);
+      return NextResponse.redirect(new URL(loginPath(`${pathname}${nextUrl.search}`), nextUrl));
     }
     return NextResponse.next();
   }
 
-  const { role, isOnboarded } = session.user;
-
   if (isAuthPage) {
-    try { await backendFetch("/auth/me", { accessToken: session.accessToken }); }
+    let current: { role: "freelancer" | "client" | "admin" | null; isOnboarded: boolean };
+    try { current = await backendFetch<typeof current>("/auth/me", { accessToken: session.accessToken }); }
     catch { return NextResponse.next(); }
+    const { role, isOnboarded } = current;
     if (role === "admin" && nextUrl.hostname === APP_HOST) return NextResponse.redirect(PUBLIC_ORIGIN);
-    const target = isOnboarded ? dashboardPathFor(role) : "/onboarding";
+    const target = isOnboarded ? safeReturnPath(nextUrl.searchParams.get("from")) ?? dashboardPathFor(role) : "/onboarding";
     return NextResponse.redirect(new URL(target, nextUrl));
   }
 
@@ -113,7 +117,7 @@ export default async function proxy(request: NextRequest, event: NextFetchEvent)
   // supports Next proxy events; retain the real event for middleware execution.
   const response = await authenticatedProxy(request, event as unknown as Parameters<typeof authenticatedProxy>[1]);
   if (!response) return response;
-  if (response.status === 409) {
+  if (response.status === 409 || response.headers.has(SESSION_PENDING_HEADER)) {
     // Never overwrite the winner's cookie with a losing request's stale JWT.
     response.headers.delete("set-cookie");
     return response;

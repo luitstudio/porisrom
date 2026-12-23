@@ -5,6 +5,7 @@ import type { Metadata } from "next";
 
 import { auth } from "@/auth";
 import { BackendApiError, backendFetch } from "@/lib/backend-api";
+import { fetchAsViewer } from "@/lib/viewer";
 import {
   ConnectionActionPanel,
   type ConnectionSummary,
@@ -38,7 +39,7 @@ type ProfileReview = {
 
 async function getProfile(id: string): Promise<CompanyProfile | null> {
   try {
-    return await backendFetch<CompanyProfile>(`/companies/${id}`);
+    return await fetchAsViewer<CompanyProfile>(`/companies/${id}`);
   } catch (err) {
     if (err instanceof BackendApiError && err.status === 404) return null;
     throw err;
@@ -47,7 +48,7 @@ async function getProfile(id: string): Promise<CompanyProfile | null> {
 
 async function getReviews(id: string): Promise<ProfileReview[]> {
   try {
-    return await backendFetch<ProfileReview[]>(`/companies/${id}/reviews`);
+    return await fetchAsViewer<ProfileReview[]>(`/companies/${id}/reviews`);
   } catch (err) {
     if (err instanceof BackendApiError && err.status === 404) return [];
     throw err;

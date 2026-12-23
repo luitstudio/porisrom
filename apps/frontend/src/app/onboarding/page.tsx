@@ -1,6 +1,11 @@
 import type { Metadata } from "next";
 
-import { auth } from "@/auth";
+import { redirect } from "next/navigation";
+
+import { DashboardGateError } from "@/components/dashboard/dashboard-gate-error";
+import { AccountActivation } from "@/components/onboarding/account-activation";
+import { CurrentUserGateUnavailableError } from "@/lib/bounded-current-user";
+import { getDashboardGate } from "@/lib/dashboard-user";
 import { OnboardingWizard } from "@/components/onboarding/onboarding-wizard";
 import { ClientOnboarding } from "@/components/onboarding/client-onboarding";
 import { backendFetch, BackendApiError } from "@/lib/backend-api";
@@ -11,27 +16,39 @@ export const metadata: Metadata = {
 };
 
 export default async function OnboardingPage() {
-  const session = await auth();
+  // The server already knows the account, so rendering never waits for the browser's own session request.
+  let gate;
+  try {
+    gate = await getDashboardGate();
+  } catch (error) {
+    if (error instanceof CurrentUserGateUnavailableError) return <DashboardGateError />;
+    throw error;
+  }
+  const { user, accessToken } = gate;
+  if (!user || !accessToken) redirect("/auth/login");
+  if (user.role === null) return <AccountActivation name={user.name} email={user.email} />;
+  if (user.role === "admin") redirect("/");
+
   const [categories, freelancerSkills] =
-    session?.user.role === "freelancer"
+    user.role === "freelancer"
       ? await Promise.all([
           backendFetch<TaxonomyItem[]>("/categories"),
           backendFetch<TaxonomyItem[]>("/skills"),
         ])
-      : session?.user.role === "client"
+      : user.role === "client"
         ? [await backendFetch<TaxonomyItem[]>("/categories"), []]
         : [[], []];
 
   let draft: OnboardingDraft | undefined;
-  if (session?.accessToken && ["client", "freelancer"].includes(session.user.role ?? "")) {
-    try { draft = await backendFetch<OnboardingDraft>(session.user.role === "client" ? "/companies/me" : "/freelancers/me", { accessToken: session.accessToken }); }
-    catch (error) { if (!(error instanceof BackendApiError && error.status === 404)) throw error; }
-  }
-  if (process.env.PORISROM_CLIENT_ONBOARDING_V4 === "true" && session?.user.role === "client") {
-    return <ClientOnboarding draft={draft} email={session.user.email ?? ""} name={session.user.name ?? ""} />;
+  try { draft = await backendFetch<OnboardingDraft>(user.role === "client" ? "/companies/me" : "/freelancers/me", { accessToken }); }
+  catch (error) { if (!(error instanceof BackendApiError && error.status === 404)) throw error; }
+  if (process.env.PORISROM_CLIENT_ONBOARDING_V4 === "true" && user.role === "client") {
+    return <ClientOnboarding draft={draft} email={user.email} name={user.name} />;
   }
   return (
     <OnboardingWizard
+      role={user.role}
+      user={{ name: user.name, email: user.email }}
       draft={draft}
       freelancerCategories={categories}
       freelancerSkills={freelancerSkills}

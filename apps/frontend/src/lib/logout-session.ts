@@ -1,5 +1,5 @@
 import { getToken } from "next-auth/jwt";
-import { backendFetch } from "@/lib/backend-api";
+import { backendFetch, BackendApiError } from "@/lib/backend-api";
 
 export async function revokeMarketplaceSession(headers: Headers) {
   const token = await getToken({ req: { headers }, secret: process.env.AUTH_SECRET,
@@ -13,7 +13,10 @@ export async function revokeMarketplaceSession(headers: Headers) {
   try {
     await backendFetch("/auth/logout", { method: "POST", accessToken: token.accessToken,
       body: { refreshToken: token.refreshToken } });
-  } catch {
+  } catch (error) {
+    // 401 means the backend no longer recognises this session: there is nothing left to revoke, and keeping the
+    // local cookies would only trap the user in a session that cannot be used or ended.
+    if (error instanceof BackendApiError && error.status === 401) return;
     throw new Error("Logout could not revoke your session. Please retry; your session cookies were retained.");
   }
 }

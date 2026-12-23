@@ -63,6 +63,8 @@ const STEP_TITLES: Record<string, { title: string; description: string }> = {
 };
 
 type OnboardingWizardProps = {
+  role: OnboardingRole;
+  user: { name: string; email: string };
   draft?: OnboardingDraft;
   freelancerCategories: TaxonomyItem[];
   freelancerSkills: TaxonomyItem[];
@@ -70,28 +72,15 @@ type OnboardingWizardProps = {
 };
 
 export function OnboardingWizard({
+  role,
+  user,
   draft,
   freelancerCategories,
   freelancerSkills,
   companyCategories,
 }: OnboardingWizardProps) {
   const router = useRouter();
-  const { data: session, status, update } = useSession();
-  const role = (session?.user.role ?? null) as OnboardingRole | null;
-
-  // Landing here right after signup/login is a client-side transition following a
-  // Server Action's redirect(), which doesn't remount the root SessionProvider — so
-  // the very first useSession() read can still reflect the pre-sign-in (unauthenticated)
-  // state even though the session cookie is already valid. Force one resync on mount.
-  const hasRequestedSessionSync = React.useRef(false);
-  const [hasCompletedSessionSync, setHasCompletedSessionSync] = React.useState(false);
-  React.useEffect(() => {
-    if (status !== "unauthenticated" || hasRequestedSessionSync.current) return;
-    hasRequestedSessionSync.current = true;
-    void update().finally(() => setHasCompletedSessionSync(true));
-  }, [status, update]);
-
-  const hasSynced = status === "authenticated" || hasCompletedSessionSync;
+  const { update } = useSession();
 
   const [stepIndex, setStepIndex] = React.useState(0);
   const [validity, setValidity] = React.useState<Record<string, boolean>>({});
@@ -101,7 +90,7 @@ export function OnboardingWizard({
   const [saved, setSaved] = React.useState(false);
   const [identityDocumentStatus, setIdentityDocumentStatus] = React.useState<IdentityReviewStatus>(draft?.identityDocumentReview?.status ?? "not_submitted");
 
-  const [freelancerProfile, setFreelancerProfile] = React.useState({ ...EMPTY_FREELANCER_PROFILE, name: draft?.user?.name ?? session?.user.name ?? "", phone: draft?.user?.phone ?? "", profilePhotoUrl: draft?.profilePhotoUrl ?? null, about: draft?.bio ?? "",
+  const [freelancerProfile, setFreelancerProfile] = React.useState({ ...EMPTY_FREELANCER_PROFILE, name: draft?.user?.name ?? user.name, phone: draft?.user?.phone ?? "", profilePhotoUrl: draft?.profilePhotoUrl ?? null, about: draft?.bio ?? "",
     address: draft?.address ?? "", state: draft?.state ?? "Assam", district: draft?.district ?? "",
     language: draft?.languages?.[0] ?? "", experience: draft?.experienceLevel ?? "",
     professions: [...(draft?.categories?.map((r) => r.category) ?? []), ...(draft?.customProfessions?.map(item => ({ id: `custom:${item.name.toLocaleLowerCase()}`, name: item.name })) ?? [])] });
@@ -110,7 +99,7 @@ export function OnboardingWizard({
   const [portfolio, setPortfolio] = React.useState(() => { const links = draft?.portfolioItems?.filter(item => item.type === "link").map(item => item.url) ?? []; return { ...EMPTY_PORTFOLIO, links: links.length ? links : [""], skills: [...(draft?.skills?.map((r) => r.skill) ?? []), ...(draft?.customSkills?.map(skill => ({ id: `custom:${skill.name.toLocaleLowerCase()}`, name: skill.name })) ?? [])] }; });
   const [accepted, setAccepted] = React.useState(false);
 
-  const steps = role ? STEPS[role] : [];
+  const steps = STEPS[role];
   const currentStep = steps[stepIndex];
   const isLastStep = stepIndex === steps.length - 1;
   const canContinue = currentStep ? validity[currentStep.id] ?? false : false;
@@ -120,7 +109,7 @@ export function OnboardingWizard({
   }
 
   async function handleFinish() {
-    if (!role || pending) return;
+    if (pending) return;
     setPending(true);
     setActionError(null);
     try {
@@ -253,20 +242,6 @@ export function OnboardingWizard({
     setStepIndex((i) => Math.max(i - 1, 0));
   }
 
-  if (status === "loading" || !hasSynced) {
-    return <OnboardingLoadingState />;
-  }
-
-  if (!role) {
-    // Role is chosen at signup now, so this shouldn't happen in normal flow —
-    // treat it as a session/auth problem rather than offering a role picker here.
-    return (
-      <div className="flex min-h-screen items-center justify-center px-4 text-center text-sm text-muted-foreground">
-        We couldn&apos;t determine your account type. Please log out and log back in.
-      </div>
-    );
-  }
-
   const roleLabel = role === "freelancer" ? "Freelancer" : "Client";
   const stepCopy = STEP_TITLES[currentStep.id];
   const validationHint =
@@ -329,7 +304,7 @@ export function OnboardingWizard({
                 freelancerProfile={freelancerProfile}
                 customerProfile={customerProfile}
                 portfolio={portfolio}
-                email={session?.user.email ?? ""}
+                email={user.email}
                 identityDocumentStatus={identityDocumentStatus}
                 onEditProfile={() => setStepIndex(0)}
                 onEditPortfolio={() => setStepIndex(1)}
@@ -390,24 +365,5 @@ export function OnboardingWizard({
         </div>
       </div>
     </OnboardingDashboardShell>
-  );
-}
-
-function OnboardingLoadingState() {
-  return (
-    <div className="min-h-screen overflow-x-clip bg-background px-3 py-5 min-[375px]:px-4 sm:px-6 sm:py-8">
-      <div className="mx-auto w-full max-w-6xl animate-pulse" aria-label="Loading onboarding" aria-busy="true">
-        <div className="h-11 w-28 rounded-lg bg-muted" />
-        <div className="mt-8 h-2 w-full rounded-full bg-muted" />
-        <div className="mt-8 h-8 w-56 max-w-[80%] rounded-lg bg-muted" />
-        <div className="mt-3 h-4 w-full max-w-md rounded bg-muted" />
-        <div className="mt-6 grid grid-cols-1 gap-4 lg:grid-cols-3">
-          <div className="h-44 rounded-xl bg-muted" />
-          <div className="h-44 rounded-xl bg-muted lg:col-span-2" />
-          <div className="h-44 rounded-xl bg-muted" />
-          <div className="h-44 rounded-xl bg-muted lg:col-span-2" />
-        </div>
-      </div>
-    </div>
   );
 }

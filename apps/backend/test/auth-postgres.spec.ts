@@ -5,7 +5,8 @@ import { ConfigService } from "@nestjs/config";
 import { JwtService } from "@nestjs/jwt";
 import { PrismaClient } from "@porisrom/database";
 import bcrypt from "bcryptjs";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { OAuth2Client } from "google-auth-library";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { AuthService } from "../src/auth/auth.service";
 
 // Explicit opt-in only: never reuse DATABASE_URL or migrate/reset an existing DB.
@@ -22,7 +23,7 @@ describe.skipIf(!testUrl)("isolated PostgreSQL session concurrency (requires POR
     db = new PrismaClient({ adapter: new PrismaPg({ connectionString: testUrl }) });
     await db.$connect();
     await db.user.create({ data: { id: userId, name: "Synthetic auth test", email, role: "client", passwordHash: await bcrypt.hash("synthetic-test-password", 4) } });
-    service = new AuthService({ db } as never, new JwtService(), new ConfigService({ JWT_ACCESS_SECRET: "synthetic-pg-access-secret", JWT_REFRESH_SECRET: "synthetic-pg-refresh-secret" }));
+    service = new AuthService({ db } as never, new JwtService(), new ConfigService({ JWT_ACCESS_SECRET: "synthetic-pg-access-secret", JWT_REFRESH_SECRET: "synthetic-pg-refresh-secret", GOOGLE_CLIENT_ID: "synthetic-client" }));
   });
   afterAll(async () => {
     if (!db) return;
@@ -34,6 +35,18 @@ describe.skipIf(!testUrl)("isolated PostgreSQL session concurrency (requires POR
     const results = await Promise.allSettled(Array.from({ length: 10 }, () => service.refresh(initial.refreshToken)));
     expect(results.filter(result => result.status === "fulfilled")).toHaveLength(1);
     expect(results.filter(result => result.status === "rejected")).toHaveLength(9);
+  });
+  it("connects a Google identity exactly once when the same challenge is submitted concurrently", async () => {
+    const sub = `google-${userId}`;
+    const verify = vi.spyOn(OAuth2Client.prototype, "verifyIdToken").mockResolvedValue({ getPayload: () => ({ sub, email, email_verified: true, iss: "https://accounts.google.com" }) } as never);
+    try {
+      const rejected = await service.googleAuthenticate({ idToken: "synthetic" }).then(() => null, error => error);
+      const challenge = rejected.getResponse().linkChallenge;
+      const results = await Promise.allSettled(Array.from({ length: 5 }, () => service.connectGoogleWithPassword({ challenge, password: "synthetic-test-password" })));
+      expect(results.filter(result => result.status === "fulfilled")).toHaveLength(1);
+      expect(await db.externalIdentity.findMany({ where: { userId } })).toHaveLength(1);
+      expect((await service.googleAuthenticate({ idToken: "synthetic" })).user.id).toBe(userId);
+    } finally { verify.mockRestore(); }
   });
   it("does not resurrect a session when refresh races logout", async () => {
     const initial = await service.login({ email, password: "synthetic-test-password" });

@@ -1,6 +1,7 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import { randomUUID } from "node:crypto";
 
+import { blockedCounterparts } from "../marketplace-access";
 import { PrismaService } from "../prisma/prisma.service";
 import { StorageMutationCoordinator, type StorageMutationLease } from "../storage-maintenance/storage-mutation-coordinator.service";
 import type { CreatePortfolioItemDto } from "./dto/create-portfolio-item.dto";
@@ -36,6 +37,7 @@ const PUBLIC_PROFILE_SELECT = {
   customProfessions: { select: { id: true, name: true } },
   portfolioItems: {
     select: { id: true, title: true, description: true, type: true, url: true },
+    orderBy: { createdAt: "desc" as const },
   },
 } as const;
 
@@ -105,9 +107,11 @@ export class FreelancerProfileService {
     };
   }
 
-  async getPublicProfile(id: string) {
+  async getPublicProfile(id: string, viewerId?: string) {
+    // A blocked profile is reported exactly like a missing one.
+    const hidden = await blockedCounterparts(this.prisma.db, viewerId);
     const profile = await this.prisma.db.freelancerProfile.findFirst({
-      where: { id, verificationStatus: "approved", user: { role: "freelancer", status: "active" } },
+      where: { id, verificationStatus: "approved", user: { role: "freelancer", status: "active" }, ...(hidden.length ? { userId: { notIn: hidden } } : {}) },
       select: PUBLIC_PROFILE_SELECT,
     });
     if (!profile) {

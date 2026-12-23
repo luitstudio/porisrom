@@ -25,6 +25,7 @@ type ConnectionActionPanelProps = {
   connection: ConnectionSummary | null;
   currentPath: string;
   messagesBasePath: string;
+  className?: string;
 };
 
 export function ConnectionActionPanel({
@@ -33,6 +34,7 @@ export function ConnectionActionPanel({
   connection,
   currentPath,
   messagesBasePath,
+  className = "mt-6",
 }: ConnectionActionPanelProps) {
   const router = useRouter();
   const [pending, setPending] = React.useState(false);
@@ -72,9 +74,9 @@ export function ConnectionActionPanel({
   }
 
   return (
-    <div className="mt-6 flex flex-col gap-2">
+    <div className={`flex flex-col gap-2 ${className}`}>
       {!connection && (
-        <Button onClick={handleConnect} disabled={pending} className="self-start">
+        <Button onClick={handleConnect} disabled={pending} className="min-h-11 self-start rounded-xl px-6">
           {pending ? "Sending..." : "Connect"}
         </Button>
       )}
@@ -100,7 +102,7 @@ export function ConnectionActionPanel({
         <Button
           render={<Link href={`${messagesBasePath}/${connection.conversation.id}`} />}
           nativeButton={false}
-          className="self-start"
+          className="min-h-11 self-start rounded-xl px-6"
         >
           Message
         </Button>

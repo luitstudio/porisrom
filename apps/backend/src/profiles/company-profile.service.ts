@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import { randomUUID } from "node:crypto";
 
+import { blockedCounterparts } from "../marketplace-access";
 import { PrismaService } from "../prisma/prisma.service";
 import { StorageMutationCoordinator, type StorageMutationLease } from "../storage-maintenance/storage-mutation-coordinator.service";
 import type { UpdateCompanyProfileDto } from "./dto/update-company-profile.dto";
@@ -83,9 +84,11 @@ export class CompanyProfileService {
     };
   }
 
-  async getPublicProfile(id: string) {
+  async getPublicProfile(id: string, viewerId?: string) {
+    // A blocked profile is reported exactly like a missing one.
+    const hidden = await blockedCounterparts(this.prisma.db, viewerId);
     const profile = await this.prisma.db.companyProfile.findFirst({
-      where: { id, verificationStatus: "approved", user: { role: "client", status: "active" } },
+      where: { id, verificationStatus: "approved", user: { role: "client", status: "active" }, ...(hidden.length ? { userId: { notIn: hidden } } : {}) },
       select: PUBLIC_PROFILE_SELECT,
     });
     if (!profile) {
