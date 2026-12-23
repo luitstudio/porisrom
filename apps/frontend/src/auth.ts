@@ -6,7 +6,7 @@ import Google from "next-auth/providers/google";
 
 import { createAuthConfig } from "@/auth.config";
 import { backendFetch, BackendApiError } from "@/lib/backend-api";
-import { googleFailurePath } from "@/lib/auth-errors";
+import { googleFailurePath, loginRejection, type LoginRejection } from "@/lib/auth-errors";
 import { classifyGoogleExchangeFailure, googleDiagnosticLogPayload } from "@/lib/google-auth-diagnostics";
 import { GOOGLE_CONNECT_COOKIE, googleConnectCookieOptions, googleConnectPath, linkChallengeFrom, returnPathFromCallbackCookie } from "@/lib/google-connect";
 import { googleLinkCompletionPath, resolveGoogleLinkCallback } from "@/lib/google-link-intent";
@@ -32,7 +32,7 @@ function sessionUser({ user, accessToken, refreshToken }: LoginResponse) {
 
 /** Tells the login form why a sign-in failed, without distinguishing an unknown email from a wrong password. */
 class LoginRejected extends CredentialsSignin {
-  constructor(code: "invalid" | "inactive" | "rate_limited" | "unavailable" | "expired" | "in_use") {
+  constructor(code: LoginRejection) {
     super();
     this.code = code;
   }
@@ -62,14 +62,11 @@ export const { handlers, auth, signIn, signOut, unstable_update } = NextAuth((re
 
           return sessionUser(result);
         } catch (error) {
-          const status = error instanceof BackendApiError ? error.status : 503;
-          if (status === 403) throw new LoginRejected("inactive");
-          if (status === 429) throw new LoginRejected("rate_limited");
-          if (status >= 500) {
+          const reason = loginRejection(error);
+          if (reason === "unavailable") {
             console.error("Backend login failed during authorize()");
-            throw new LoginRejected("unavailable");
           }
-          throw new LoginRejected("invalid");
+          throw new LoginRejected(reason);
         }
       },
     }),
@@ -82,12 +79,10 @@ export const { handlers, auth, signIn, signOut, unstable_update } = NextAuth((re
         try {
           return sessionUser(await backendFetch<LoginResponse>("/auth/google/connect", { method: "POST", body: { challenge, password } }));
         } catch (error) {
-          const status = error instanceof BackendApiError ? error.status : 503;
-          if (status === 401) throw new LoginRejected("invalid");
-          if (status === 403) throw new LoginRejected("inactive");
+          const status = error instanceof BackendApiError ? error.status : null;
           if (status === 409) throw new LoginRejected("in_use");
-          if (status === 429) throw new LoginRejected("rate_limited");
-          throw new LoginRejected(status >= 500 ? "unavailable" : "expired");
+          const reason = loginRejection(error);
+          throw new LoginRejected(reason === "invalid" && status !== 401 ? "expired" : reason);
         }
       },
     }),

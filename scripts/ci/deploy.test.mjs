@@ -272,6 +272,15 @@ test("staging override isolates the stack and keeps it on demand", () => {
   assert.equal(mib, 2560);
 });
 
+test("staging frontend and admin reach the backend over the private network, not through the Caddy allowlist", () => {
+  const services = Object.fromEntries(read("deploy/compose.vps-staging.yml").replace(/\r/g, "").split(/^services:$/m)[1].split(/^ {2}(?=[a-z]+:$)/m).slice(1).map((s) => [s.split(":", 1)[0], s]));
+  for (const [name, body] of Object.entries(services)) assert.equal(/^ {6}BACKEND_URL: http:\/\/backend:4000( #.*)?$/m.test(body), ["frontend", "admin"].includes(name), name);
+  assert.match(services.backend, /127\.0\.0\.1:4400:4000/);
+  // Production and the manifest contract keep the public HTTPS origin.
+  assert.doesNotMatch(read("deploy/compose.production.yml") + read("deploy/compose.production.images.yml"), /http:\/\/backend/);
+  assert.doesNotMatch(read("deploy/caddy/porisrom-staging-sites.caddy"), /remote_ip[^\n]*\b(10|172|192)\./);
+});
+
 test("the server entrypoint never adds Docker access for the deploy user and never deletes data", () => {
   const e = read("deploy/server/porisrom-deploy-entrypoint");
   assert.doesNotMatch(e, /\beval\b|\bdocker (volume|system) (rm|prune)|compose[^\n]* down|\bdown -v\b|--volumes|rm -rf \/(var|opt|etc)|usermod|groupadd|chmod 777/);

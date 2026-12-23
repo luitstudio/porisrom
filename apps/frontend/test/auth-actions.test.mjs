@@ -8,7 +8,7 @@ import { signIn } from "@/auth";
 import { backendFetch, BackendApiError } from "@/lib/backend-api";
 import { AuthError } from "next-auth";
 import { connectGoogleAction, loginAction, signupAction } from "../src/app/auth/actions";
-import { authErrorMessage } from "../src/lib/auth-errors";
+import { authErrorMessage, googleFailurePath, loginRejection } from "../src/lib/auth-errors";
 import { challengeEmail, googleConnectCookieOptions, googleConnectPath, linkChallengeFrom, returnPathFromCallbackCookie } from "../src/lib/google-connect";
 const form = { email: " Synthetic@example.test ", password: "Synthetic-test-only!" };
 const rejected = code => Object.assign(new AuthError("Synthetic credential rejection"), { code });
@@ -100,6 +100,17 @@ describe("connecting Google with an existing password", () => {
     expect(challengeEmail(token(1))).toBeNull();
     expect(challengeEmail("garbage")).toBeNull();
   });
+});
+
+it("reports an inactive account only when the backend says so, not for a 403 from a proxy in between", () => {
+  expect(loginRejection(new BackendApiError(403, "Account is not active"))).toBe("inactive");
+  // An empty edge response reaches the client as this generic message.
+  expect(loginRejection(new BackendApiError(403, "Request failed"))).toBe("unavailable");
+  expect(loginRejection(new BackendApiError(401, "Invalid credentials"))).toBe("invalid");
+  expect(loginRejection(new BackendApiError(429, "slow down"))).toBe("rate_limited");
+  expect(loginRejection(new BackendApiError(502, "bad gateway"))).toBe("unavailable");
+  expect(loginRejection(new Error("offline"))).toBe("unavailable");
+  expect(googleFailurePath("backend_rejected")).toBe("/auth/login?error=google_unavailable");
 });
 
 it("never echoes an unknown error code from the address bar", () => {

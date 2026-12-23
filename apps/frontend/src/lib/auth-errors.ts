@@ -1,3 +1,4 @@
+import { BackendApiError } from "@/lib/backend-api";
 import type { GoogleExchangeDiagnostic } from "@/lib/google-auth-diagnostics";
 
 /** Codes that may appear in /auth/login?error=…; anything else is reported as a generic failure, never echoed. */
@@ -19,6 +20,19 @@ export function authErrorMessage(code: unknown): string | null {
   return Object.hasOwn(AUTH_ERROR_MESSAGES, code)
     ? AUTH_ERROR_MESSAGES[code as keyof typeof AUTH_ERROR_MESSAGES]
     : "We couldn’t sign you in. Please try again.";
+}
+
+export type LoginRejection = "invalid" | "inactive" | "rate_limited" | "unavailable" | "expired" | "in_use";
+
+/**
+ * Why the backend refused a password. Only its own answer means an inactive account: any other 403 comes from something
+ * in between, such as a proxy allowlist, and must not be reported as a problem with the visitor's account.
+ */
+export function loginRejection(error: unknown): LoginRejection {
+  if (!(error instanceof BackendApiError)) return "unavailable";
+  if (error.status === 403) return error.message === "Account is not active" ? "inactive" : "unavailable";
+  if (error.status === 429) return "rate_limited";
+  return error.status >= 500 ? "unavailable" : "invalid";
 }
 
 export function googleFailurePath(category: GoogleExchangeDiagnostic["category"]): string {

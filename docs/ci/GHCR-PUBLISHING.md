@@ -96,6 +96,8 @@ Consequences:
   `https://api.example.test` are verification builds and can never be published.
 - The runtime `BACKEND_URL` / `NEXT_PUBLIC_BACKEND_URL` in `production.env` must match the origins recorded in the
   manifest (`release.images.env` repeats them in comments).
+- `staging.env` follows the same rule, but `compose.vps-staging.yml` overrides the frontend and admin containers'
+  `BACKEND_URL` with the private `http://backend:4000`: the staging Caddy allowlist refuses container addresses.
 - Only those two public origins are ever passed as build arguments. Secrets are never build arguments, so none can
   be baked into a layer or appear in provenance.
 
