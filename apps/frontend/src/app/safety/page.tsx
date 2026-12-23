@@ -10,7 +10,7 @@ import styles from "./freelancer-safety.module.css";
 
 export default async function SafetyPage() {
   const session = await auth();
-  if (!session?.accessToken || session.error) redirect("/auth/login");
+  if (!session?.accessToken || session.error) redirect("/auth/login?from=/safety");
   const [blocks, cases] = await Promise.all([
     backendFetch<{ id: string; blockedUser: { name: string } }[]>("/safety/blocks", { accessToken: session.accessToken }),
     backendFetch<{ id: string; kind: string; status: string; reason: string; decisionReason: string | null; events: { id: string; action: string; note: string | null }[] }[]>("/safety/cases", { accessToken: session.accessToken }),

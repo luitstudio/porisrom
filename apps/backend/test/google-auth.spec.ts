@@ -1,13 +1,10 @@
 import { ConflictException, ForbiddenException, UnauthorizedException } from "@nestjs/common";
 import type { ConfigService } from "@nestjs/config";
 import type { JwtService } from "@nestjs/jwt";
-import { plainToInstance } from "class-transformer";
-import { validate } from "class-validator";
 import { OAuth2Client } from "google-auth-library";
 import { describe, expect, it, vi, afterEach } from "vitest";
 
 import { AuthService } from "../src/auth/auth.service";
-import { GoogleAuthDto } from "../src/auth/dto/google-auth.dto";
 import type { PrismaService } from "../src/prisma/prisma.service";
 
 const activeUser = {
@@ -21,12 +18,11 @@ function harness() {
   const db = {
     user: { findUnique: vi.fn(), create: vi.fn() },
     externalIdentity: { findUnique: vi.fn(), create: vi.fn() },
-    googleLinkIntent: { create: vi.fn(), updateMany: vi.fn() },
+    googleLinkIntent: { create: vi.fn(), updateMany: vi.fn(), deleteMany: vi.fn() },
     authSession: { create: vi.fn().mockResolvedValue({}) },
   };
   const jwt = {
     sign: vi.fn(() => "signed-token"),
-    verify: vi.fn(() => ({ purpose: "google-signup", role: "client", termsVersion: "2026-11-03", privacyPolicyVersion: "2026-11-03" })),
     decode: vi.fn(() => ({ exp: Math.floor(Date.now() / 1000) + 600 })),
   };
   const config = { getOrThrow: vi.fn((name: string) => name === "GOOGLE_CLIENT_ID" ? "google-client" : "jwt-secret"), get: vi.fn() };
@@ -40,30 +36,30 @@ function verifiedTicket(overrides: Record<string, unknown> = {}) {
 describe("Google authentication exchange", () => {
   afterEach(() => vi.restoreAllMocks());
 
-  it("accepts an omitted signup intent but rejects a non-string supplied value", async () => {
-    const omitted = plainToInstance(GoogleAuthDto, { idToken: "test-token" });
-    const invalid = plainToInstance(GoogleAuthDto, { idToken: "test-token", signupIntent: 1 });
+  it("creates a pending account from the verified Google profile, without a role or assumed consent", async () => {
+    const { db, service } = harness();
+    vi.spyOn(OAuth2Client.prototype, "verifyIdToken").mockResolvedValue(verifiedTicket({ name: " Google User " }) as never);
+    db.externalIdentity.findUnique.mockResolvedValue(null);
+    db.user.findUnique.mockResolvedValue(null);
+    db.user.create.mockImplementation(async ({ data }: { data: typeof activeUser }) => ({ ...activeUser, ...data }));
 
-    await expect(validate(omitted)).resolves.toHaveLength(0);
-    await expect(validate(invalid)).resolves.toEqual(expect.arrayContaining([
-      expect.objectContaining({ property: "signupIntent" }),
-    ]));
+    const result = await service.googleAuthenticate({ idToken: "test-token" });
+
+    expect(result).toMatchObject({ accessToken: "signed-token", user: { name: "Google User", role: null, isOnboarded: false } });
+    const { data } = db.user.create.mock.calls[0]![0];
+    expect(data).toMatchObject({ name: "Google User", role: null, passwordHash: expect.any(String),
+      externalIdentities: { create: { provider: "google", providerSubject: "google-subject" } } });
+    expect(data).not.toHaveProperty("termsAcceptedAt");
+    expect(data).not.toHaveProperty("privacyPolicyAcceptedAt");
   });
 
-  it("creates a Google signup with durable identity, consent, and ordinary backend tokens", async () => {
+  it("leaves the name empty for confirmation when Google supplies none", async () => {
     const { db, service } = harness();
     vi.spyOn(OAuth2Client.prototype, "verifyIdToken").mockResolvedValue(verifiedTicket() as never);
     db.externalIdentity.findUnique.mockResolvedValue(null);
     db.user.findUnique.mockResolvedValue(null);
     db.user.create.mockImplementation(async ({ data }: { data: typeof activeUser }) => ({ ...activeUser, ...data }));
-
-    const result = await service.googleAuthenticate({ idToken: "test-token", signupIntent: "intent" });
-
-    expect(result.accessToken).toBe("signed-token");
-    expect(db.user.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({
-      passwordHash: expect.any(String), termsVersion: "2026-11-03", privacyPolicyVersion: "2026-11-03",
-      externalIdentities: expect.objectContaining({ create: expect.objectContaining({ provider: "google", providerSubject: "google-subject" }) }),
-    }) }));
+    expect((await service.googleAuthenticate({ idToken: "test-token" })).user.name).toBe("");
   });
 
   it("rejects an invalid Google token before looking up or issuing a session", async () => {
@@ -79,15 +75,6 @@ describe("Google authentication exchange", () => {
     db.externalIdentity.findUnique.mockResolvedValue(null);
     db.user.findUnique.mockResolvedValue(activeUser);
     await expect(service.googleAuthenticate({ idToken: "test-token" })).rejects.toBeInstanceOf(ConflictException);
-  });
-
-  it("rejects a missing or replay-invalid signup intent without creating an account", async () => {
-    const { db, service } = harness();
-    vi.spyOn(OAuth2Client.prototype, "verifyIdToken").mockResolvedValue(verifiedTicket() as never);
-    db.externalIdentity.findUnique.mockResolvedValue(null);
-    db.user.findUnique.mockResolvedValue(null);
-    await expect(service.googleAuthenticate({ idToken: "test-token" })).rejects.toBeInstanceOf(ForbiddenException);
-    expect(db.user.create).not.toHaveBeenCalled();
   });
 
   it("links only an explicitly authenticated matching-email account", async () => {

@@ -1,11 +1,14 @@
-import NextAuth from "next-auth";
+import NextAuth, { CredentialsSignin } from "next-auth";
 import { getToken } from "next-auth/jwt";
+import { cookies } from "next/headers";
 import Credentials from "next-auth/providers/credentials";
 import Google from "next-auth/providers/google";
 
 import { createAuthConfig } from "@/auth.config";
 import { backendFetch, BackendApiError } from "@/lib/backend-api";
+import { googleFailurePath } from "@/lib/auth-errors";
 import { classifyGoogleExchangeFailure, googleDiagnosticLogPayload } from "@/lib/google-auth-diagnostics";
+import { GOOGLE_CONNECT_COOKIE, googleConnectCookieOptions, googleConnectPath, linkChallengeFrom, returnPathFromCallbackCookie } from "@/lib/google-connect";
 import { googleLinkCompletionPath, resolveGoogleLinkCallback } from "@/lib/google-link-intent";
 import { GOOGLE_OIDC_CHECKS } from "@/lib/google-oidc-security";
 import { writeLocalGoogleAuthDiagnostic } from "@/lib/local-google-auth-diagnostics";
@@ -23,7 +26,19 @@ type LoginResponse = {
   refreshToken: string;
 };
 
-export const { handlers, auth, signIn, signOut } = NextAuth((request) => ({
+function sessionUser({ user, accessToken, refreshToken }: LoginResponse) {
+  return { id: user.id, name: user.name, email: user.email, role: user.role, isOnboarded: user.isOnboarded, accessToken, refreshToken };
+}
+
+/** Tells the login form why a sign-in failed, without distinguishing an unknown email from a wrong password. */
+class LoginRejected extends CredentialsSignin {
+  constructor(code: "invalid" | "inactive" | "rate_limited" | "unavailable" | "expired" | "in_use") {
+    super();
+    this.code = code;
+  }
+}
+
+export const { handlers, auth, signIn, signOut, unstable_update } = NextAuth((request) => ({
   ...createAuthConfig(Boolean(request)),
   providers: [
     Credentials({
@@ -45,18 +60,34 @@ export const { handlers, auth, signIn, signOut } = NextAuth((request) => ({
             body: { email: email.toLowerCase(), password },
           });
 
-          return {
-            id: result.user.id,
-            name: result.user.name,
-            email: result.user.email,
-            role: result.user.role,
-            isOnboarded: result.user.isOnboarded,
-            accessToken: result.accessToken,
-            refreshToken: result.refreshToken,
-          };
-        } catch {
-          console.error("Backend login failed during authorize()");
-          return null;
+          return sessionUser(result);
+        } catch (error) {
+          const status = error instanceof BackendApiError ? error.status : 503;
+          if (status === 403) throw new LoginRejected("inactive");
+          if (status === 429) throw new LoginRejected("rate_limited");
+          if (status >= 500) {
+            console.error("Backend login failed during authorize()");
+            throw new LoginRejected("unavailable");
+          }
+          throw new LoginRejected("invalid");
+        }
+      },
+    }),
+    // Finishes a Google sign-in for an existing password account; the backend validates the challenge and the password.
+    Credentials({
+      id: "google-connect",
+      credentials: { challenge: {}, password: {} },
+      async authorize({ challenge, password }) {
+        if (typeof challenge !== "string" || typeof password !== "string") return null;
+        try {
+          return sessionUser(await backendFetch<LoginResponse>("/auth/google/connect", { method: "POST", body: { challenge, password } }));
+        } catch (error) {
+          const status = error instanceof BackendApiError ? error.status : 503;
+          if (status === 401) throw new LoginRejected("invalid");
+          if (status === 403) throw new LoginRejected("inactive");
+          if (status === 409) throw new LoginRejected("in_use");
+          if (status === 429) throw new LoginRejected("rate_limited");
+          throw new LoginRejected(status >= 500 ? "unavailable" : "expired");
         }
       },
     }),
@@ -93,23 +124,25 @@ export const { handlers, auth, signIn, signOut } = NextAuth((request) => ({
         const diagnostic = { event: "google_identity_token_missing" } as const;
         console.warn(JSON.stringify(diagnostic));
         await writeLocalGoogleAuthDiagnostic(diagnostic);
-        return false;
+        return googleFailurePath("invalid_or_unverified_google_identity");
       }
-      const signupIntent = request?.headers.get("cookie")?.split(";")
-        .map((value) => value.trim().split("=", 2))
-        .find(([name]) => name === "porisrom_google_signup_intent")?.[1];
       try {
         const result = await backendFetch<LoginResponse>("/auth/google", {
           method: "POST",
-          body: { idToken: account.id_token, ...(signupIntent ? { signupIntent: decodeURIComponent(signupIntent) } : {}) },
+          body: { idToken: account.id_token },
         });
-        Object.assign(user, { id: result.user.id, name: result.user.name, email: result.user.email, role: result.user.role, isOnboarded: result.user.isOnboarded, accessToken: result.accessToken, refreshToken: result.refreshToken });
+        Object.assign(user, sessionUser(result));
         return true;
       } catch (error) {
         const diagnostic = classifyGoogleExchangeFailure(error);
         console.warn(googleDiagnosticLogPayload(diagnostic));
         await writeLocalGoogleAuthDiagnostic(diagnostic);
-        return false;
+        const challenge = error instanceof BackendApiError && error.status === 409 ? linkChallengeFrom(error.data) : null;
+        if (challenge) {
+          (await cookies()).set(GOOGLE_CONNECT_COOKIE, challenge, googleConnectCookieOptions());
+          return googleConnectPath(returnPathFromCallbackCookie(request?.headers.get("cookie")));
+        }
+        return googleFailurePath(diagnostic.category);
       }
     },
   },

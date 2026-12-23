@@ -9,9 +9,9 @@ export default function FreelancersLoading() {
         <div className="animate-pulse" aria-label="Loading freelancers" aria-busy="true" role="status">
           <div className="h-9 w-48 rounded-lg bg-muted sm:w-64" />
           <div className="mt-3 h-4 w-32 rounded bg-muted" />
-          <div className="mt-6 grid grid-cols-1 gap-3 min-[430px]:grid-cols-2 md:grid-cols-4 lg:grid-cols-7">
-            {Array.from({ length: 7 }, (_, index) => (
-              <div key={index} className={`h-11 rounded-lg bg-muted ${index === 0 ? "min-[430px]:col-span-2 md:col-span-2 lg:col-span-1" : ""}`} />
+          <div className="mt-6 grid grid-cols-2 gap-3 md:grid-cols-4">
+            {Array.from({ length: 8 }, (_, index) => (
+              <div key={index} className="h-11 rounded-lg bg-muted" />
             ))}
           </div>
           <div className="mt-8 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">

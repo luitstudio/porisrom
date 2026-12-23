@@ -1,148 +1,95 @@
 "use server";
 
-import { redirect } from "next/navigation";
-import { cookies } from "next/headers";
 import { AuthError } from "next-auth";
+import { cookies } from "next/headers";
 import { z } from "zod";
 
 import { signIn } from "@/auth";
 import { BackendApiError, backendFetch } from "@/lib/backend-api";
+import { GOOGLE_CONNECT_COOKIE, googleConnectCookieOptions } from "@/lib/google-connect";
+import { safeReturnPath } from "@/lib/return-path";
 
-export type AuthActionState = {
-  error?: string;
-  fieldErrors?: Partial<Record<"name" | "email" | "password" | "role", string>>;
+/**
+ * On success the caller loads `redirectTo` as a full document, so no client state from before sign-in survives.
+ */
+export type AuthActionResult = { redirectTo: string } | { error: string };
+
+const email = z.string().trim().toLowerCase().email("Enter a valid email address.");
+const loginSchema = z.object({ email, password: z.string().min(1, "Enter your password.") });
+const signupSchema = z.object({
+  email,
+  password: z.string().min(8, "Use at least 8 characters.").max(72, "Use 72 characters or fewer."),
+});
+
+const LOGIN_ERRORS: Record<string, string> = {
+  inactive: "This account isn’t active. Contact support@porisrom.com for help.",
+  rate_limited: "Too many attempts. Wait a few minutes, then try again.",
+  unavailable: "We couldn’t reach Porisrom right now. Please try again in a moment.",
 };
 
-const signupSchema = z.object({
-  name: z.string().trim().min(2, "Enter your full name."),
-  email: z.string().trim().toLowerCase().email("Enter a valid email address."),
-  password: z.string().min(8, "Password must be at least 8 characters."),
-  role: z.enum(["freelancer", "client"], { message: "Choose an account type." }),
-  acceptedTerms: z.literal(true, { error: "Accept the Terms of Service and Privacy Policy to continue." }),
-});
+export async function loginAction(input: { email: string; password: string; from?: string | null }): Promise<AuthActionResult> {
+  const parsed = loginSchema.safeParse(input);
+  if (!parsed.success) return { error: parsed.error.issues[0]?.message ?? "Check your details and try again." };
 
-const loginSchema = z.object({
-  email: z.string().trim().toLowerCase().email("Enter a valid email address."),
-  password: z.string().min(1, "Enter your password."),
-});
-
-export async function signupAction(
-  _prevState: AuthActionState,
-  formData: FormData
-): Promise<AuthActionState> {
-  const parsed = signupSchema.safeParse({
-    name: formData.get("name"),
-    email: formData.get("email"),
-    password: formData.get("password"),
-    role: formData.get("role"),
-    acceptedTerms: formData.get("acceptedTerms") === "true",
-  });
-
-  if (!parsed.success) {
-    const flattened = z.flattenError(parsed.error);
-    return {
-      error: "Please review the highlighted fields.",
-      fieldErrors: {
-        name: flattened.fieldErrors.name?.[0],
-        email: flattened.fieldErrors.email?.[0],
-        password: flattened.fieldErrors.password?.[0],
-        role: flattened.fieldErrors.role?.[0],
-      },
-    };
-  }
-
-  const { name, email, password, role } = parsed.data;
-
-  let signupSession: { accessToken: string; refreshToken: string };
+  // Credentials performs the single backend login; a preflight login would leave an orphan session.
   try {
-    signupSession = await backendFetch("/auth/signup", {
-      method: "POST",
-      body: { name, email, password, role, acceptedTerms: true },
-    });
+    await signIn("credentials", { ...parsed.data, redirect: false });
   } catch (error) {
-    if (error instanceof BackendApiError) {
-      if (error.status === 409) {
-        return { error: "An account with this email already exists. Try logging in instead." };
-      }
-      if (error.status === 429) {
-        return { error: "Too many signup attempts. Please wait a moment and try again." };
-      }
-      if (error.status >= 500 || /internal server error/i.test(error.message)) {
-        return { error: "We couldn’t create your account right now. Please try again shortly." };
-      }
-      return { error: error.message || "We couldn’t create your account. Please check your details and try again." };
-    }
-    return { error: "Something went wrong. Please try again." };
+    if (!(error instanceof AuthError)) throw error;
+    const code = (error as AuthError & { code?: string }).code ?? "";
+    return { error: LOGIN_ERRORS[code] ?? "Incorrect email or password. If you joined with Google, continue with Google instead." };
   }
-
-  // Registration issues a backend session; Auth.js establishes its own session
-  // through Credentials. Revoke the transient registration session first.
-  try {
-    await backendFetch("/auth/logout", { method: "POST", accessToken: signupSession.accessToken, body: { refreshToken: signupSession.refreshToken } });
-  } catch {
-    return { error: "Account created, but sign-in setup could not be completed. Please log in." };
-  }
-
-  try {
-    await signIn("credentials", { email, password, redirect: false });
-  } catch {
-    return { error: "Account created, but sign-in failed. Please log in." };
-  }
-
-  redirect("/onboarding");
+  // The proxy sends accounts that have not finished onboarding there first.
+  return { redirectTo: safeReturnPath(input.from) ?? "/dashboard" };
 }
 
-export async function loginAction(
-  _prevState: AuthActionState,
-  formData: FormData
-): Promise<AuthActionState> {
-  const parsed = loginSchema.safeParse({
-    email: formData.get("email"),
-    password: formData.get("password"),
-  });
-
-  if (!parsed.success) {
-    return { error: parsed.error.issues[0]?.message ?? "Invalid input." };
-  }
-
-  const { email, password } = parsed.data;
+/** Connects the Google identity verified a moment ago to the existing account that owns this password, and signs in. */
+export async function connectGoogleAction(input: { password: string; from?: string | null }): Promise<AuthActionResult> {
+  if (typeof input.password !== "string" || !input.password) return { error: "Enter your password." };
+  const from = safeReturnPath(input.from);
+  const restart = { redirectTo: `/auth/login?error=google_connect_expired${from ? `&from=${encodeURIComponent(from)}` : ""}` };
+  const store = await cookies();
+  const challenge = store.get(GOOGLE_CONNECT_COOKIE)?.value;
+  if (!challenge) return restart;
+  const forget = () => store.set(GOOGLE_CONNECT_COOKIE, "", googleConnectCookieOptions(0));
 
   try {
-    await signIn("credentials", { email, password, redirect: false });
+    await signIn("google-connect", { challenge, password: input.password, redirect: false });
   } catch (error) {
-    if (error instanceof AuthError) {
-      return { error: "Invalid email or password." };
+    if (!(error instanceof AuthError)) throw error;
+    const code = (error as AuthError & { code?: string }).code ?? "";
+    if (code === "expired") {
+      forget();
+      return restart;
     }
-    throw error;
+    if (code === "in_use") return { error: "This Google account is already connected to another Porisrom account." };
+    return { error: LOGIN_ERRORS[code] ?? "That password isn’t right. Please try again." };
   }
-
-  // Credentials performs the single backend login. Dashboard routing already
-  // checks role and onboarding; a preflight login would leave an orphan session.
-  redirect("/dashboard");
+  forget();
+  return { redirectTo: from ?? "/dashboard" };
 }
 
-export async function googleSignupAction(formData: FormData) {
-  const parsed = signupSchema.pick({ role: true, acceptedTerms: true }).safeParse({
-    role: formData.get("role"),
-    acceptedTerms: formData.get("acceptedTerms") === "true",
-  });
-  if (!parsed.success) redirect("/auth/signup?error=terms-required");
+export async function signupAction(input: { email: string; password: string }): Promise<AuthActionResult> {
+  const parsed = signupSchema.safeParse(input);
+  if (!parsed.success) return { error: parsed.error.issues[0]?.message ?? "Check your details and try again." };
 
+  let registration: { accessToken: string; refreshToken: string };
   try {
-    const { signupIntent } = await backendFetch<{ signupIntent: string }>("/auth/google/signup-intent", {
-      method: "POST",
-      body: { role: parsed.data.role, acceptedTerms: true },
-    });
-    const cookieStore = await cookies();
-    cookieStore.set("porisrom_google_signup_intent", signupIntent, {
-      httpOnly: true,
-      sameSite: "lax",
-      secure: process.env.NODE_ENV === "production",
-      maxAge: 10 * 60,
-      path: "/",
-    });
-  } catch {
-    redirect("/auth/signup?error=google-unavailable");
+    registration = await backendFetch("/auth/signup", { method: "POST", body: parsed.data });
+  } catch (error) {
+    const status = error instanceof BackendApiError ? error.status : 503;
+    if (status === 429) return { error: "Too many attempts. Wait a few minutes, then try again." };
+    if (status >= 500) return { error: "We couldn’t create your account right now. Please try again in a moment." };
+    // Deliberately the same for every rejection: it must not confirm that an email is registered.
+    return { error: "We couldn’t create an account with these details. If you’ve used Porisrom before, log in or continue with Google." };
   }
-  await signIn("google", { redirectTo: "/onboarding" });
+
+  // Registration issues a backend session, but Auth.js establishes its own through Credentials: revoke the first.
+  try {
+    await backendFetch("/auth/logout", { method: "POST", accessToken: registration.accessToken, body: { refreshToken: registration.refreshToken } });
+    await signIn("credentials", { ...parsed.data, redirect: false });
+  } catch {
+    return { error: "Your account was created, but we couldn’t sign you in. Please log in." };
+  }
+  return { redirectTo: "/onboarding" };
 }

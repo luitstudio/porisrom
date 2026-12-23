@@ -8,7 +8,7 @@ import { motion } from "framer-motion";
 import { Briefcase, ChevronDown, FolderKanban, LogOut, Menu, MessageSquare, Search, Settings, User, Users } from "lucide-react";
 
 import { cn } from "@/lib/utils";
-import { appPath } from "@/lib/site-domains";
+import { AppLink } from "@/components/common/app-link";
 import { CANONICAL_CATEGORIES, categoryHref } from "@/lib/service-categories";
 import { discoveryNavigationForRole } from "@/lib/discovery-navigation";
 import { BrandLogo } from "@/components/common/brand-logo";
@@ -23,7 +23,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { signOutAction } from "@/app/dashboard/actions";
+import { SignOutForm } from "@/components/dashboard/sign-out-form";
 import {
   Sheet,
   SheetClose,
@@ -207,7 +207,7 @@ export function Navbar({ isAuthenticated = false, variant = "default" }: NavbarP
             className="flex lg:hidden"
           >
             <Button
-              render={<Link href={appPath(isAuthenticated ? "/dashboard" : "/auth/signup")} />}
+              render={<AppLink href={isAuthenticated ? "/dashboard" : "/auth/signup"} />}
               nativeButton={false}
               size="sm"
               className="min-h-11 rounded-full bg-primary px-3 text-xs font-semibold tracking-wide text-primary-foreground shadow-sm hover:bg-primary/90 min-[375px]:px-4"
@@ -249,7 +249,7 @@ export function Navbar({ isAuthenticated = false, variant = "default" }: NavbarP
           ) : (
             <>
               <Button
-                render={<Link href={appPath("/auth/login")} />}
+                render={<AppLink href="/auth/login" />}
                 nativeButton={false}
                 variant="ghost"
                 className="rounded-full text-foreground/75 hover:text-foreground"
@@ -262,7 +262,7 @@ export function Navbar({ isAuthenticated = false, variant = "default" }: NavbarP
                 transition={{ duration: 0.2 }}
               >
                 <Button
-                  render={<Link href={appPath("/auth/signup")} />}
+                  render={<AppLink href="/auth/signup" />}
                   nativeButton={false}
                   className={cn("rounded-full bg-primary px-5 text-primary-foreground shadow-md hover:bg-primary/90", variant === "landing" && "h-11 px-6 shadow-none")}
                 >
@@ -331,11 +331,11 @@ function FreelancerAccountMenu({ name }: { name: string }) {
           <Settings /> Account Settings
         </DropdownMenuItem>
         <DropdownMenuSeparator />
-        <form action={signOutAction}>
-          <DropdownMenuItem render={<button type="submit" />} className="min-h-11 w-full px-2.5" variant="destructive">
+        <SignOutForm>
+          <DropdownMenuItem closeOnClick={false} render={<button type="submit" />} className="min-h-11 w-full px-2.5" variant="destructive">
             <LogOut /> Sign out
           </DropdownMenuItem>
-        </form>
+        </SignOutForm>
       </DropdownMenuContent>
     </DropdownMenu>
   );
@@ -425,7 +425,7 @@ function MobileMenu({
           </SheetClose>
 
           <SheetClose
-            render={<Link href={appPath(isAuthenticated ? "/dashboard" : "/auth/signup")} />}
+            render={<AppLink href={isAuthenticated ? "/dashboard" : "/auth/signup"} />}
             nativeButton={false}
             className={cn(
               buttonVariants({ size: "lg" }),
@@ -436,7 +436,7 @@ function MobileMenu({
           </SheetClose>
           {!isAuthenticated && (
             <SheetClose
-              render={<Link href={appPath("/auth/login")} />}
+              render={<AppLink href="/auth/login" />}
               nativeButton={false}
               className={cn(
                 buttonVariants({ variant: "outline", size: "lg" }),

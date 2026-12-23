@@ -1,15 +1,14 @@
 import Image from "next/image";
-import Link from "next/link";
-import { appPath } from "@/lib/site-domains";
+import { AppLink } from "@/components/common/app-link";
 import { ArrowRight, BadgeIndianRupee, BriefcaseBusiness, Search, UserRound, type LucideIcon } from "lucide-react";
 
 type JourneyStep = { number: string; title: string; description: string; icon: LucideIcon; href: string; cta: string; image: string; alt: string; tone: "cream" | "red" | "green" };
 
 const STEPS: JourneyStep[] = [
-  { number: "01", title: "Create your profile", description: "Showcase your skills, experience, and expertise so the right clients can discover you.", icon: UserRound, href: appPath("/auth/signup"), cta: "Get started", image: "/illustrations/porisrom-how-it-works/profile.png", alt: "Hand-drawn freelancer creating a professional profile on a laptop", tone: "cream" },
+  { number: "01", title: "Create your profile", description: "Showcase your skills, experience, and expertise so the right clients can discover you.", icon: UserRound, href: "/auth/signup", cta: "Get started", image: "/illustrations/porisrom-how-it-works/profile.png", alt: "Hand-drawn freelancer creating a professional profile on a laptop", tone: "cream" },
   { number: "02", title: "Discover matching gigs", description: "Find projects that match your skills, interests, and experience.", icon: Search, href: "/freelancers", cta: "Explore gigs", image: "/illustrations/porisrom-how-it-works/gigs.png", alt: "Hand-drawn freelancer searching through project opportunities", tone: "red" },
-  { number: "03", title: "Manage your work", description: "Track projects, collaborate with clients, and keep everything organized in one place.", icon: BriefcaseBusiness, href: appPath("/auth/login"), cta: "See how it works", image: "/illustrations/porisrom-how-it-works/work.png", alt: "Hand-drawn professional managing a project checklist on a laptop", tone: "cream" },
-  { number: "04", title: "Pay when work is done", description: "Agree on the scope, complete the work, and receive the agreed payment directly.", icon: BadgeIndianRupee, href: appPath("/auth/signup"), cta: "Learn about payments", image: "/illustrations/porisrom-how-it-works/payment.png", alt: "Hand-drawn freelancer celebrating a completed payment", tone: "green" },
+  { number: "03", title: "Manage your work", description: "Track projects, collaborate with clients, and keep everything organized in one place.", icon: BriefcaseBusiness, href: "/auth/login", cta: "See how it works", image: "/illustrations/porisrom-how-it-works/work.png", alt: "Hand-drawn professional managing a project checklist on a laptop", tone: "cream" },
+  { number: "04", title: "Pay when work is done", description: "Agree on the scope, complete the work, and receive the agreed payment directly.", icon: BadgeIndianRupee, href: "/auth/signup", cta: "Learn about payments", image: "/illustrations/porisrom-how-it-works/payment.png", alt: "Hand-drawn freelancer celebrating a completed payment", tone: "green" },
 ];
 
 const cardTone = { cream: "bg-[#f7f3e9] text-[#171815]", red: "bg-[#ef3826] text-[#fff9ef]", green: "bg-[#075a50] text-[#fff9ef]" } as const;
@@ -52,9 +51,9 @@ export function HowItWorksSection() {
                     <p className={`mt-4 max-w-[15rem] text-sm leading-6 ${darkTone ? "text-[#fff9ef]/90" : "text-[#45443e]"}`}>{step.description}</p>
                   </div>
                   <Image src={step.image} alt={step.alt} width={900} height={1200} sizes="(min-width: 1024px) 24vw, (min-width: 768px) 40vw, 86vw" className={`pointer-events-none relative z-[2] mt-4 h-[175px] w-full self-end object-contain object-right-bottom transition-transform duration-300 group-hover:-translate-y-1 motion-reduce:transform-none md:absolute md:bottom-0 md:right-0 md:mt-0 md:h-auto md:w-[54%] md:max-w-[245px] ${step.tone === "red" || step.tone === "green" ? "mix-blend-screen" : ""}`} />
-                  <Link href={step.href} className={`relative z-10 mt-4 inline-flex min-h-11 items-center gap-3 self-start text-sm font-bold focus-visible:ring-3 focus-visible:ring-[#9be65b] focus-visible:outline-none md:mt-auto ${darkTone ? "text-[#fff9ef]" : "text-[#171815]"}`}>
+                  <AppLink href={step.href} className={`relative z-10 mt-4 inline-flex min-h-11 items-center gap-3 self-start text-sm font-bold focus-visible:ring-3 focus-visible:ring-[#9be65b] focus-visible:outline-none md:mt-auto ${darkTone ? "text-[#fff9ef]" : "text-[#171815]"}`}>
                     <span className={`flex size-10 items-center justify-center rounded-full transition-transform group-hover:translate-x-1 motion-reduce:transform-none ${darkTone ? "bg-[#fff9ef] text-[#171815]" : "bg-[#ef3826] text-[#fff9ef]"}`}><ArrowRight className="size-5" aria-hidden="true" /></span>{step.cta}
-                  </Link>
+                  </AppLink>
                 </article>
               </li>
             );

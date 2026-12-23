@@ -5,7 +5,13 @@ import { backendFetch, BackendApiError } from "@/lib/backend-api";
 import { authLogger } from "@/lib/auth-logger";
 import { createRefreshCoordinator } from "@/lib/refresh-coordinator";
 
-const coordinateRefresh = createRefreshCoordinator<{ accessToken: string; refreshToken: string }>();
+type RefreshResult = {
+  accessToken: string;
+  refreshToken: string;
+  user?: { name: string; role: "freelancer" | "client" | "admin" | null; isOnboarded: boolean };
+};
+
+const coordinateRefresh = createRefreshCoordinator<RefreshResult>();
 
 const ACCESS_TOKEN_LIFETIME_MS = 15 * 60 * 1000; // matches backend JWT_ACCESS_EXPIRES_IN
 function accessExpiry(token: string) {
@@ -18,21 +24,25 @@ function accessExpiry(token: string) {
 
 async function refreshAccessToken(token: JWT): Promise<JWT> {
   try {
-    const result = await coordinateRefresh(token.refreshToken, () => backendFetch<{ accessToken: string; refreshToken: string }>(
+    const result = await coordinateRefresh(token.refreshToken, () => backendFetch<RefreshResult>(
       "/auth/refresh",
       { method: "POST", body: { refreshToken: token.refreshToken } },
     ));
 
     return {
       ...token,
+      // The backend owns these; renewing them here heals a session whose account was completed on another device.
+      ...(result.user ? { name: result.user.name, role: result.user.role, isOnboarded: result.user.isOnboarded } : {}),
       accessToken: result.accessToken,
       refreshToken: result.refreshToken,
       accessTokenExpires: accessExpiry(result.accessToken),
       error: undefined,
     };
   } catch (error) {
-    if (error instanceof BackendApiError && error.status === 409) return { ...token, error: "RefreshPending" };
-    return { ...token, error: "RefreshFailed" };
+    // Only an explicit rejection ends the session. A rotation collision (409) or an unreachable backend is
+    // retryable: the refresh token is still the current one, so the user must not be sent to log in again.
+    if (error instanceof BackendApiError && (error.status === 401 || error.status === 403)) return { ...token, error: "RefreshFailed" };
+    return { ...token, error: "RefreshPending" };
   }
 }
 
@@ -42,6 +52,7 @@ export function createAuthConfig(allowRefresh = true): NextAuthConfig { return {
   logger: authLogger,
   pages: {
     signIn: "/auth/login",
+    error: "/auth/login",
   },
   session: {
     strategy: "jwt",
@@ -60,9 +71,11 @@ export function createAuthConfig(allowRefresh = true): NextAuthConfig { return {
 
       if (trigger === "update" && session) {
         const update = session as Partial<{
+          name: string;
           role: "freelancer" | "client" | "admin" | null;
           isOnboarded: boolean;
         }>;
+        if (typeof update.name === "string") token.name = update.name;
         if (update.role !== undefined) token.role = update.role;
         if (update.isOnboarded !== undefined) token.isOnboarded = update.isOnboarded;
       }

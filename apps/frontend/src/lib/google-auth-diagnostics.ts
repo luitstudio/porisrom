@@ -5,7 +5,6 @@ export type GoogleExchangeDiagnostic = {
   category:
     | "password_account_link_required"
     | "invalid_or_unverified_google_identity"
-    | "missing_or_expired_signup_consent"
     | "inactive_account"
     | "rate_limited"
     | "backend_server_failure"
@@ -23,10 +22,8 @@ export function classifyGoogleExchangeFailure(error: unknown): GoogleExchangeDia
 
   const message = error.message;
   let category: GoogleExchangeDiagnostic["category"] = "backend_rejected";
-  if (error.status === 409 && message === "Google account is not linked. Sign in with your password and link it from Settings.") {
+  if (error.status === 409 && message === "Google account is not linked") {
     category = "password_account_link_required";
-  } else if (message === "Invalid or expired Google signup intent" || message === "Complete Google signup from the registration form") {
-    category = "missing_or_expired_signup_consent";
   } else if (error.status === 401) {
     category = "invalid_or_unverified_google_identity";
   } else if (error.status === 403 && message === "Account is not active") {

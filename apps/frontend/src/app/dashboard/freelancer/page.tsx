@@ -8,7 +8,7 @@ import { getFreelancerReviewDashboardAction } from "@/app/reviews/actions";
 import { getFinancialHistoryAction, listWorkAssignmentsAction } from "@/app/work-assignments/actions";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Progress } from "@/components/ui/progress";
-import { getFreelancerDashboardGate } from "@/lib/freelancer-dashboard-user";
+import { getDashboardGate } from "@/lib/dashboard-user";
 import { ProfileVerificationCard } from "@/components/dashboard/profile-verification-card";
 import { VerificationFocusRefresh } from "@/components/dashboard/verification-focus-refresh";
 import { getProfileVerification } from "@/lib/profile-verification";
@@ -40,7 +40,7 @@ async function withDashboardTimeout<T>(request: Promise<T>, fallback: T): Promis
 }
 
 export default async function FreelancerDashboardPage() {
-  const { user, accessToken } = await getFreelancerDashboardGate();
+  const { user, accessToken } = await getDashboardGate();
   if (!user) redirect("/auth/login");
   const verificationStatus = accessToken ? await getProfileVerification("freelancer", accessToken) : null;
   const [connectionResult, conversationResult, financial, reviews] = await Promise.all([

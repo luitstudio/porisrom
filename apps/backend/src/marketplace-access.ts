@@ -11,6 +11,16 @@ export async function hasParticipantBlock(db: Pick<Prisma.TransactionClient, "us
   ] }, select: { id: true } });
 }
 
+/** Accounts that must not see, or be seen by, the viewer because either side has an active block. */
+export async function blockedCounterparts(db: Pick<Prisma.TransactionClient, "userBlock">, viewerId?: string): Promise<string[]> {
+  if (!viewerId) return [];
+  const rows = await db.userBlock.findMany({
+    where: { unblockedAt: null, OR: [{ blockerId: viewerId }, { blockedUserId: viewerId }] },
+    select: { blockerId: true, blockedUserId: true },
+  });
+  return rows.map((row) => row.blockerId === viewerId ? row.blockedUserId : row.blockerId);
+}
+
 export async function assertNoParticipantBlock(db: Pick<Prisma.TransactionClient, "userBlock">, pair: ParticipantPair) {
   if (await hasParticipantBlock(db, pair)) throw new ForbiddenException("This relationship is read-only. Use safety settings or administrative escalation.");
 }

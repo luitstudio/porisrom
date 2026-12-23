@@ -5,12 +5,11 @@ import { createRefreshCoordinator as adminCoordinator } from "../../admin/src/li
 
 vi.mock("next-auth/jwt", () => ({ getToken: vi.fn() }));
 vi.mock("@/lib/backend-api", () => ({ backendFetch: vi.fn(), BackendApiError: class extends Error { constructor(status, message) { super(message); this.status = status; } } }));
-vi.mock("@/auth", () => ({ signOut: vi.fn(), handlers: { GET: vi.fn(), POST: vi.fn() } }));
-vi.mock("next/headers", () => ({ headers: vi.fn(async () => new Headers({ cookie: "authjs.session-token=synthetic" })) }));
+vi.mock("@/auth", () => ({ handlers: { GET: vi.fn(), POST: vi.fn() } }));
 import { getToken } from "next-auth/jwt";
 import { backendFetch, BackendApiError } from "@/lib/backend-api";
-import { signOut, handlers } from "@/auth";
-import { signOutAction } from "../src/app/dashboard/actions";
+import { handlers } from "@/auth";
+import { revokeMarketplaceSession } from "../src/lib/logout-session";
 import { createAuthConfig } from "../src/auth.config";
 import { GET, POST } from "../src/app/api/auth/[...nextauth]/route";
 
@@ -35,19 +34,43 @@ describe.each([["marketplace", marketplaceCoordinator], ["admin", adminCoordinat
   });
 });
 
-it("revokes before clearing marketplace cookies using both credentials", async () => {
+const signedIn = new Headers({ cookie: "authjs.session-token=synthetic" });
+
+it("revokes the marketplace session using both credentials", async () => {
   getToken.mockResolvedValue({ accessToken: "synthetic-expired-access", refreshToken: "synthetic-refresh" });
   backendFetch.mockResolvedValue({ success: true });
-  await signOutAction();
+  await revokeMarketplaceSession(signedIn);
   expect(backendFetch).toHaveBeenCalledWith("/auth/logout", { method: "POST", accessToken: "synthetic-expired-access", body: { refreshToken: "synthetic-refresh" } });
-  expect(backendFetch.mock.invocationCallOrder[0]).toBeLessThan(signOut.mock.invocationCallOrder[0]);
 });
 
 it("retains the marketplace session and reports unconfirmed revocation on failure", async () => {
   getToken.mockResolvedValue({ accessToken: "synthetic-access", refreshToken: "synthetic-refresh" });
-  backendFetch.mockRejectedValue(new Error("offline"));
-  await expect(signOutAction()).rejects.toThrow("could not revoke");
-  expect(signOut).not.toHaveBeenCalled();
+  for (const failure of [new Error("offline"), new BackendApiError(503, "unavailable"), new BackendApiError(429, "slow down")]) {
+    backendFetch.mockRejectedValueOnce(failure);
+    await expect(revokeMarketplaceSession(signedIn)).rejects.toThrow("could not revoke");
+  }
+});
+
+it("lets a session the backend no longer recognises be cleared locally", async () => {
+  getToken.mockResolvedValue({ accessToken: "synthetic-access", refreshToken: "synthetic-refresh" });
+  backendFetch.mockRejectedValue(new BackendApiError(401, "Invalid session"));
+  await expect(revokeMarketplaceSession(signedIn)).resolves.toBeUndefined();
+});
+
+it("ends a session only when the backend rejects it, not when it is briefly unreachable", async () => {
+  const run = async (failure, refreshToken) => {
+    backendFetch.mockRejectedValueOnce(failure);
+    return (await createAuthConfig().callbacks.jwt({ token: { refreshToken, accessTokenExpires: 0 } })).error;
+  };
+  expect(await run(new BackendApiError(401, "revoked"), "rejected-cookie")).toBe("RefreshFailed");
+  expect(await run(new BackendApiError(503, "down"), "outage-cookie")).toBe("RefreshPending");
+  expect(await run(new TypeError("fetch failed"), "offline-cookie")).toBe("RefreshPending");
+});
+
+it("takes the account type from the backend when renewing a session", async () => {
+  backendFetch.mockResolvedValueOnce({ accessToken: "synthetic-new", refreshToken: "synthetic-next", user: { name: "Synthetic", role: "client", isOnboarded: true } });
+  const result = await createAuthConfig().callbacks.jwt({ token: { refreshToken: "role-cookie", accessTokenExpires: 0, role: null, isOnboarded: false } });
+  expect(result).toMatchObject({ role: "client", isOnboarded: true, name: "Synthetic", error: undefined });
 });
 
 it("does not rotate backend credentials during read-only rendering", async () => {
@@ -82,4 +105,11 @@ it("checks the signed Auth.js CSRF cookie before revocation on direct signout", 
   expect(backendFetch).not.toHaveBeenCalled();
   expect((await POST(make(digest))).status).toBe(200);
   expect(backendFetch).toHaveBeenCalledTimes(1);
+  expect(backendFetch.mock.invocationCallOrder[0]).toBeLessThan(handlers.POST.mock.invocationCallOrder[0]);
+  handlers.POST.mockClear();
+  backendFetch.mockRejectedValueOnce(new Error("offline"));
+  const failed = await POST(make(digest));
+  expect(failed.status).toBe(503);
+  expect(await failed.json()).not.toHaveProperty("url");
+  expect(handlers.POST).not.toHaveBeenCalled();
 });

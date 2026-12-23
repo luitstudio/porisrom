@@ -5,7 +5,7 @@ import { usePathname } from "next/navigation";
 import { LogOut } from "lucide-react";
 
 import { cn } from "@/lib/utils";
-import { signOutAction } from "@/app/dashboard/actions";
+import { SignOutForm } from "@/components/dashboard/sign-out-form";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Progress } from "@/components/ui/progress";
 import { BrandLogo } from "@/components/common/brand-logo";
@@ -77,7 +77,7 @@ export function FreelancerSidebar({ name, email, completionPercent, accessToken 
           <Progress value={completionPercent} className="h-1.5 bg-muted" />
         </div>
 
-        <form action={signOutAction}>
+        <SignOutForm>
           <button
             type="submit"
             className="flex min-h-9 w-full items-center gap-3 rounded-lg text-sm font-medium text-[#a3a3a3] transition-colors hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
@@ -85,7 +85,7 @@ export function FreelancerSidebar({ name, email, completionPercent, accessToken 
             <LogOut className="size-4" />
             Sign out
           </button>
-        </form>
+        </SignOutForm>
       </div>
     </aside>
   );

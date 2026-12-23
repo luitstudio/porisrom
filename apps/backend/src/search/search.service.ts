@@ -1,6 +1,7 @@
 import { Injectable } from "@nestjs/common";
 import type { Prisma } from "@porisrom/database";
 
+import { blockedCounterparts } from "../marketplace-access";
 import { PrismaService } from "../prisma/prisma.service";
 import type { SearchCompaniesDto } from "./dto/search-companies.dto";
 import type { SearchFreelancersDto } from "./dto/search-freelancers.dto";
@@ -22,7 +23,7 @@ export class SearchService {
   constructor(private readonly prisma: PrismaService) {}
 
   async searchFreelancers(query: SearchFreelancersDto, viewerId?: string) {
-    const excluded = await this.hiddenCounterparts(viewerId);
+    const excluded = await blockedCounterparts(this.prisma.db, viewerId);
     const page = query.page ?? 1;
     const pageSize = query.pageSize ?? 20;
     const keyword = normaliseKeyword(query.keyword);
@@ -61,6 +62,9 @@ export class SearchService {
           user: { select: { name: true } },
           categories: { select: { category: { select: { id: true, name: true, slug: true } } } },
           customProfessions: { select: { id: true, name: true } },
+          skills: { select: { skill: { select: { id: true, name: true } } }, take: 8 },
+          customSkills: { select: { id: true, name: true }, take: 8 },
+          _count: { select: { portfolioItems: true } },
         },
         orderBy: [{ ratingAvg: "desc" }, { ratingCount: "desc" }, { id: "asc" }],
         skip: (page - 1) * pageSize,
@@ -73,7 +77,7 @@ export class SearchService {
   }
 
   async searchCompanies(query: SearchCompaniesDto, viewerId?: string) {
-    const excluded = await this.hiddenCounterparts(viewerId);
+    const excluded = await blockedCounterparts(this.prisma.db, viewerId);
     const page = query.page ?? 1;
     const pageSize = query.pageSize ?? 20;
     const keyword = normaliseKeyword(query.keyword);
@@ -116,13 +120,6 @@ export class SearchService {
     ]);
 
     return { items, page, pageSize, total };
-  }
-
-  private async hiddenCounterparts(viewerId?: string) {
-    if (!viewerId) return [];
-    const rows = await this.prisma.db.userBlock.findMany({ where: { unblockedAt: null,
-      OR: [{ blockerId: viewerId }, { blockedUserId: viewerId }] }, select: { blockerId: true, blockedUserId: true } });
-    return rows.map((row) => row.blockerId === viewerId ? row.blockedUserId : row.blockerId);
   }
 
   private freelancerKeywordBranches(keyword: string): Prisma.FreelancerProfileWhereInput[] {

@@ -12,7 +12,10 @@ Roles column: **F** = Freelancer, **C** = Company/Client, **A** = Admin, **Publi
 
 | Method | Path | Roles | Notes |
 |---|---|---|---|
-| POST | `/auth/signup` | Public | body includes chosen role (freelancer/client) — fixed at signup, no switching |
+| POST | `/auth/signup` | Public | email + password; name, role and terms are optional here (role requires accepted terms). Without a role the account stays pending |
+| POST | `/auth/activate` | Signed in, pending account | name, role (freelancer/client) and accepted terms; works once — role is fixed afterwards, no switching |
+| POST | `/auth/google` | Public | verified Google ID token; signs in, or creates a pending account. If the email already has a password account: 409 with a `linkChallenge` (10 min, single use) |
+| POST | `/auth/google/connect` | Public | `linkChallenge` + the account password; links the Google identity and signs in |
 | POST | `/auth/login` | Public | issues access + refresh cookies |
 | POST | `/auth/refresh` | Public (valid refresh cookie) | rotates access token |
 | POST | `/auth/logout` | F/C/A | clears cookies |

@@ -6,6 +6,7 @@ import type { Response } from "express";
 import { CurrentUser, type CurrentUserPayload } from "../auth/decorators/current-user.decorator";
 import { Roles } from "../auth/decorators/roles.decorator";
 import { JwtAuthGuard } from "../auth/guards/jwt-auth.guard";
+import { OptionalJwtAuthGuard } from "../auth/guards/optional-jwt-auth.guard";
 import { RolesGuard } from "../auth/guards/roles.guard";
 import { CreatePortfolioItemDto } from "./dto/create-portfolio-item.dto";
 import { UpdateFreelancerProfileDto } from "./dto/update-freelancer-profile.dto";
@@ -47,8 +48,9 @@ export class FreelancerProfileController {
   }
 
   @Get(":id")
-  getPublic(@Param("id") id: string) {
-    return this.freelancerProfileService.getPublicProfile(id);
+  @UseGuards(OptionalJwtAuthGuard)
+  getPublic(@Param("id") id: string, @CurrentUser() viewer?: CurrentUserPayload) {
+    return this.freelancerProfileService.getPublicProfile(id, viewer?.userId);
   }
 
   @Patch("me")

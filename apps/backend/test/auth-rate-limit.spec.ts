@@ -32,7 +32,6 @@ describe("auth rate limiting", () => {
     ["/signup", { email: "person@example.com" }, 5],
     ["/login", { email: "person@example.com" }, 10],
     ["/google", {}, 10],
-    ["/google/signup-intent", {}, 5],
     ["/refresh", { refreshToken: "refresh-token" }, 30],
   ] as const)("limits %s after its configured allowance", (path, body, allowance) => {
     const guard = new AuthRateLimitGuard();
@@ -48,6 +47,16 @@ describe("auth rate limiting", () => {
       expect((error as HttpException).message).not.toContain("person@example.com");
       expect((error as HttpException).message).not.toContain("refresh-token");
     }
+  });
+
+  it("limits Google sign-in and logout per account, not across everyone behind the marketplace server", () => {
+    const guard = new AuthRateLimitGuard();
+    const idToken = (sub: string) => `h.${Buffer.from(JSON.stringify({ sub })).toString("base64url")}.s`;
+    for (let attempt = 0; attempt < 10; attempt += 1) guard.canActivate(context("/google", { idToken: idToken("first") }));
+    expect(() => guard.canActivate(context("/google", { idToken: idToken("first") }))).toThrow(HttpException);
+    expect(guard.canActivate(context("/google", { idToken: idToken("second") }))).toBe(true);
+    for (let attempt = 0; attempt < 30; attempt += 1) guard.canActivate(context("/logout", { refreshToken: "first" }));
+    expect(guard.canActivate(context("/logout", { refreshToken: "second" }))).toBe(true);
   });
 
   it("keeps separate account limits independent", () => {

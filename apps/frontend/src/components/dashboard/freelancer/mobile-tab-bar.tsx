@@ -5,7 +5,7 @@ import { usePathname } from "next/navigation";
 import { Menu } from "lucide-react";
 
 import { cn } from "@/lib/utils";
-import { signOutAction } from "@/app/dashboard/actions";
+import { SignOutForm } from "@/components/dashboard/sign-out-form";
 import {
   Sheet,
   SheetClose,
@@ -89,14 +89,14 @@ export function MobileTabBar({ accessToken }: { accessToken: string }) {
                 </SheetClose>
               );
             })}
-            <form action={signOutAction}>
+            <SignOutForm>
               <button
                 type="submit"
                 className="flex min-h-12 w-full items-center gap-3 rounded-xl px-3 py-3 text-left text-sm font-medium text-muted-foreground hover:bg-secondary"
               >
                 Sign out
               </button>
-            </form>
+            </SignOutForm>
           </div>
         </SheetContent>
       </Sheet>

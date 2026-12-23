@@ -6,6 +6,7 @@ import { createReadStream } from "fs";
 import { CurrentUser, type CurrentUserPayload } from "../auth/decorators/current-user.decorator";
 import { Roles } from "../auth/decorators/roles.decorator";
 import { JwtAuthGuard } from "../auth/guards/jwt-auth.guard";
+import { OptionalJwtAuthGuard } from "../auth/guards/optional-jwt-auth.guard";
 import { RolesGuard } from "../auth/guards/roles.guard";
 import { CompanyDocumentService } from "./company-document.service";
 import { CompanyProfileService } from "./company-profile.service";
@@ -28,8 +29,9 @@ export class CompanyProfileController {
   }
 
   @Get(":id")
-  getPublic(@Param("id") id: string) {
-    return this.companyProfileService.getPublicProfile(id);
+  @UseGuards(OptionalJwtAuthGuard)
+  getPublic(@Param("id") id: string, @CurrentUser() viewer?: CurrentUserPayload) {
+    return this.companyProfileService.getPublicProfile(id, viewer?.userId);
   }
 
   @Patch("me")

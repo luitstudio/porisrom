@@ -23,7 +23,7 @@ Backend: `apps/backend/src/security-headers.ts` (does not overwrite a header alr
 
 ## Trusted-proxy configuration (required before Caddy goes live)
 
-The backend never sets Express `trust proxy`, so `request.ip` is the TCP peer address. This is the secure default (a client cannot spoof `X-Forwarded-For`), but behind a reverse proxy **every client appears to have the proxy's address**. `AuthRateLimitGuard` keys the `google`, `signup-intent` and `logout` limits (and the fallback for `login`, `signup` and `refresh`) on `request.ip`, so all users would share one bucket.
+The backend never sets Express `trust proxy`, so `request.ip` is the TCP peer address. This is the secure default (a client cannot spoof `X-Forwarded-For`), but behind a reverse proxy **every client appears to have the proxy's address**. `AuthRateLimitGuard` therefore limits per account or token (`login`/`signup` by email, `google` by Google account, `refresh`/`logout` by refresh token). Only requests without a usable value fall back to `request.ip`, and those share one bucket.
 
 When the Caddy topology is confirmed:
 

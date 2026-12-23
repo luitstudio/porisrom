@@ -13,12 +13,20 @@ export function getBackendUrl() {
 
 export class BackendApiError extends Error {
   status: number;
+  /** Parsed response body. May hold credentials (such as a link challenge): never log it. */
+  data: unknown;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, data: unknown = null) {
     super(message);
     this.status = status;
+    // Not enumerable, so generic error printing leaves it out.
+    Object.defineProperty(this, "data", { value: data, enumerable: false });
   }
 }
+
+// Upper bound for every server-to-server call, so an unresponsive backend becomes a retryable error instead of a
+// page that stays on its loading skeleton.
+const BACKEND_TIMEOUT_MS = 15_000;
 
 type BackendFetchOptions = {
   method?: "GET" | "POST" | "PATCH" | "DELETE";
@@ -48,13 +56,13 @@ export async function backendFetch<T = unknown>(
     },
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
     cache: "no-store",
-    signal: options.signal,
+    signal: options.signal ?? AbortSignal.timeout(BACKEND_TIMEOUT_MS),
   });
 
   const data = await res.json().catch(() => null);
 
   if (!res.ok) {
-    throw new BackendApiError(res.status, extractMessage(data));
+    throw new BackendApiError(res.status, extractMessage(data), data);
   }
 
   return data as T;

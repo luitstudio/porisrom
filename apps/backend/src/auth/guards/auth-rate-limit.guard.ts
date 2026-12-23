@@ -18,11 +18,11 @@ type RateLimitRule = {
 type AttemptWindow = { count: number; resetAt: number };
 
 const RULES: Record<string, RateLimitRule> = {
-  logout: { limit: 30, windowMs: 5 * 60 * 1000, key: request => request.ip || "unknown" },
+  logout: { limit: 30, windowMs: 5 * 60 * 1000, key: refreshKey },
   signup: { limit: 5, windowMs: 15 * 60 * 1000, key: accountKey },
   login: { limit: 10, windowMs: 15 * 60 * 1000, key: accountKey },
-  google: { limit: 10, windowMs: 15 * 60 * 1000, key: request => request.ip || "unknown" },
-  "signup-intent": { limit: 5, windowMs: 15 * 60 * 1000, key: request => request.ip || "unknown" },
+  google: { limit: 10, windowMs: 15 * 60 * 1000, key: googleKey },
+  connect: { limit: 5, windowMs: 15 * 60 * 1000, key: googleConnectKey },
   refresh: { limit: 30, windowMs: 5 * 60 * 1000, key: refreshKey },
 };
 
@@ -79,6 +79,27 @@ function accountKey(request: Request): string {
   return typeof email === "string" && email.trim()
     ? email.trim().toLowerCase()
     : request.ip || "unknown";
+}
+
+// The marketplace server calls this API on behalf of every visitor, so the peer address is shared by all of them.
+// Limit per Google account instead; the token itself is verified by the service, never trusted here.
+function googleKey(request: Request): string {
+  return googleSubjectKey(request, request.body?.idToken, "sub");
+}
+
+// Per Google identity, so requesting a new challenge does not grant more password attempts.
+function googleConnectKey(request: Request): string {
+  return googleSubjectKey(request, request.body?.challenge, "googleSubject");
+}
+
+function googleSubjectKey(request: Request, token: unknown, claim: string): string {
+  if (typeof token === "string") {
+    try {
+      const subject = JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString("utf8"))?.[claim];
+      if (typeof subject === "string" && subject) return `sub:${createHash("sha256").update(subject).digest("hex")}`;
+    } catch { /* Malformed tokens share the per-address allowance. */ }
+  }
+  return request.ip || "unknown";
 }
 
 function refreshKey(request: Request): string {
