@@ -5,7 +5,7 @@
 //
 //   node scripts/run-deploy-lifecycle-it.mjs --new-tag <tag> --new-sha <40 hex> [--new-tree <dir>]
 //        [--old-tag <tag> --old-sha <40 hex> --old-tree <dir>]   baseline: reproduce the release's failures first
-//        [--out <dir>] [--keep]
+//        [--out <dir>] [--keep] [--scope core]   core: host A only, root cause + recovery + deploy + redeploy
 //
 // Images must already exist locally as porisrom-it/<target>:<tag> for backend frontend admin migrate admission verifier
 // finalizer (built from the Dockerfile with BACKEND_URL=NEXT_PUBLIC_BACKEND_URL=https://api-staging.porisrom.com and the
@@ -43,6 +43,8 @@ function startHost(name) {
     "-v", `${name}-docker:/var/lib/docker`, "docker:29-dind"], { capture: true });
   hosts.push(name);
   waitDaemon(name);
+  // docker:dind is Alpine without bash; the harness is bash. Everything else is installed by "prepare".
+  docker(["exec", name, "sh", "-c", "command -v bash >/dev/null || apk add --no-cache -q bash"], { capture: true });
   docker(["exec", name, "mkdir", "-p", "/it/old", "/it/new"], { capture: true });
   docker(["cp", resolve(newTree, "scripts/it/deploy-lifecycle"), `${name}:/it/harness`], { capture: true });
   docker(["cp", resolve(newTree, "deploy"), `${name}:/it/new/deploy`], { capture: true });
@@ -68,15 +70,23 @@ const phase = (name, verb) => {
 const results = [];
 try {
   rmSync(out, { recursive: true, force: true }); mkdirSync(out, { recursive: true });
+  const prepared = (r) => { results.push(r); if (r.status !== 0) throw new Error(`${r.name} failed (${r.status})`); };
   startHost("porisrom-it-host-a");
-  results.push(phase("porisrom-it-host-a", "prepare"));
+  prepared(phase("porisrom-it-host-a", "prepare"));
+  if (args.scope === "core") {
+    if (!args["old-tag"]) fail("--scope core needs the baseline (--old-tag)");
+    results.push(phase("porisrom-it-host-a", "core"));
+    throw Object.assign(new Error("core scope complete"), { done: true });
+  }
   results.push(phase("porisrom-it-host-a", args["old-tag"] ? "baseline-and-upgrade" : "ci-upgrade"));
   console.log("\n##### porisrom-it-host-a: host reboot (Docker daemon restart)");
   docker(["restart", "porisrom-it-host-a"], { capture: true }); waitDaemon("porisrom-it-host-a");
   results.push(phase("porisrom-it-host-a", "after-reboot"));
   startHost("porisrom-it-host-b");
-  results.push(phase("porisrom-it-host-b", "prepare"));
+  prepared(phase("porisrom-it-host-b", "prepare"));
   results.push(phase("porisrom-it-host-b", "fresh"));
+} catch (error) {
+  if (!error.done) console.error(`deploy-lifecycle-it: stopped: ${error.message}`);
 } finally {
   for (const name of hosts) {
     docker(["cp", `${name}:/it/logs`, resolve(out, name)], { capture: true, allowFailure: true });

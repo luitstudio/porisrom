@@ -94,8 +94,16 @@ ep() {
   printf '    request %s -> exit %s, result %s (log %s)\n' "${2:-request}" "$rc" "${LAST_RESULT:-none}" "$LAST_LOG"
   return 0
 }
-# interactive <answer> <command...>: commands that insist on a terminal (adopt-record, recover-blocked).
-interactive() { local a=$1; shift; printf '%s\n' "$a" | script -qec "$(printf '%q ' "$@")" /dev/null; }
+# interactive <answer> <command...>: commands that insist on a terminal (adopt-record, recover-blocked). Like an operator,
+# it types only once the "Type the ..." prompt is shown: earlier input can be consumed by the checks that run before it.
+interactive() {
+  local a=$1 t; shift; t=$(mktemp)
+  { trap '' PIPE
+    for _ in $(seq 1 240); do
+      if grep -q 'Type the ' "$t"; then printf '%s\n' "$a" 2>/dev/null || true; break; fi
+      [[ ! -e $t.done ]] || break; sleep 0.5
+    done; } | { r=0; script -qefc "$(printf '%q ' "$@")" /dev/null || r=$?; touch "$t.done"; exit "$r"; } | tee "$t"
+}
 
 # ---------------------------------------------------------------- environment files
 
@@ -163,7 +171,7 @@ init_staging() { # <tree> <bundle dir>
 
 # ---------------------------------------------------------------- inspection helpers
 
-stg() { (source "$ENTRY" >/dev/null 2>&1; setup_context staging; compose_for "$(readlink -f "$STATE/current" 2>/dev/null || echo "${REL:?}")"; "${COMPOSE[@]}" --profile verifier --profile finalizer "$@"); }
+stg() { (source "$ENTRY" >/dev/null 2>&1; setup_context staging; compose_for "$(readlink -e "$STATE/current" 2>/dev/null || echo "${REL:?}")"; "${COMPOSE[@]}" --profile verifier --profile finalizer "$@"); }
 cid_of() { docker ps -aq --filter label=com.docker.compose.project=porisrom-staging --filter "label=com.docker.compose.service=$1" --filter label=com.docker.compose.oneoff=False | head -n1; }
 mounts_of() { docker inspect --format '{{range .Mounts}}{{printf "%s <- %s rw=%t\n" .Destination (or .Name .Source) .RW}}{{end}}' "$1"; }
 health_of() { docker inspect --format '{{.State.Status}}/{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$1"; }

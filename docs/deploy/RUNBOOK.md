@@ -37,7 +37,43 @@ validate request, size and hash the bundle, allowlist and extract it, re-validat
 | database ahead of the release | stop (exit 31) |
 | unknown output | stop (exit 32) |
 
-then start services, wait for health, require verifier and finalizer to stay running (no restarts) after a settle period, compare every running container's image ID with the manifest digest, run the smoke test locally and through Caddy, and finally record the release (`current`/`previous` links, `history.jsonl`).
+then start PostgreSQL, **recreate** every application and worker container (`--force-recreate`, never reuse), wait for health (the workers report healthy only after their real startup checks), verify the running state of each container (below), require verifier and finalizer to stay running and healthy (no restarts) after a settle period, compare every running container's image ID with the manifest digest, run the smoke test locally and through Caddy, and finally record the release (`current`/`previous` links, `history.jsonl`).
+
+## Secret delivery, container reconciliation and readiness
+
+**Why.** Standalone Compose bind-mounts file secrets with the host file's owner and mode; the service-level `uid`/`gid`/`mode` keys are Swarm-only and ignored. A root `0600` key is therefore unreadable by the `node` (1000) runtime user (`EACCES`). Compose's `config-hash` label also does not cover a secret's path or content, so `compose up` silently **reuses** an existing container with its old mounts after a secret is repointed or rotated. That reuse is why the staging deploy of `20261222T192522Z-c6327e0c21ee` failed again after the manual copies passed `compose run` probes: probes create fresh containers, while `up` restarted the old admission container, which still mounted the root-only key.
+
+**What the entrypoint does now** (`prepare_secret_delivery`, inside `preflight`):
+
+1. Each of the seven `*_FILE` values in the env file is validated. The file must be inside the env directory, with no `..` in the path, a regular file reached without symlinks, owned by root, and 1 B to 64 KiB in size. Private keys must be mode `0600` with one link; certificates must not be group or world writable. Any problem stops the deploy (exit 78) before anything is touched. `configure-staging-env.sh check` additionally requires the canonical `staging-pki/runtime/<file>` paths.
+2. Docker must not run with user-namespace remapping or in rootless mode, because ownership would not map.
+3. The files are copied into `/var/lib/porisrom/deployments/<env>/compose-secrets/` (`root 0700`) via a temp file, `chown 0:1000`, `chmod 0440`, `cmp` and an atomic rename. Only root and GID 1000 inside the containers can read them; the canonical keys stay `root 0600`. Compose is pointed at the copies through the process environment, which overrides the env file. Nothing is written into the attested release directory.
+4. Every application and worker container is recreated on each deploy, rollback and `staging-start`, so rotated material and path changes always reach the running process.
+5. `verify_runtime_state` then checks each service:
+   - exactly one container, created during this run;
+   - its `config-hash` equal to `compose config --hash`;
+   - its running mounts identical to the declared mounts (type, source, target, read-only);
+   - its delivered secret files byte-identical to the canonical files.
+6. On any failure, `record_failure_diagnostics` logs state, exit code, OOM, restart count, health and mounts. It saves the last 200 log lines of each container to `/var/lib/porisrom/deployments/<env>/logs/<time>-diagnostics/` (root only, never sent to GitHub).
+
+**Real readiness.** Each service proves it can work before it reports ready:
+- **Admission** checks its database credential (`SELECT 1`) before listening. It exposes `GET /health/mtls`, which returns 200 only for an authorized client certificate.
+- **Verifier** checks its signing key, inbox, output directories and database, plus an mTLS round trip to admission.
+- **Finalizer** completes one processing pass.
+
+Only then does each worker write `/tmp/porisrom-ready`, which its Compose health check tests. The verifier's candidate inbox is mounted at `/artifacts/backup-candidates`, beside (not inside) the read-only `/artifacts/private` volume, so no mountpoint has to exist inside a volume.
+
+**Rotation or path change.** Replace the file under `staging-pki/runtime/` (root-owned; mode `0600` for keys). Run `configure-staging-env.sh check`, then deploy or run `staging-start`. Copies elsewhere are refused. `configure-staging-env.sh normalize-secret-paths` rewrites a `*_FILE` value to the canonical path, but only when the referenced file is byte-identical to the canonical file.
+
+**Recovering a failed staging deployment that left `BLOCKED`.** Run `sudo porisrom-deploy-entrypoint staging recover-blocked`. It is interactive and runs on the server only; the CI sudoers rule cannot reach it.
+
+Before it does anything, it requires:
+- a staging `BLOCKED` marker whose last history record is `failed_blocked`, with no migration applied;
+- no `IN_PROGRESS` marker;
+- the recorded database identity;
+- an up-to-date schema.
+
+It then shows a summary and asks the operator to type the release id. Only after that does it stop staging, move the marker to `recovery/` and record `cleared` in history. Volumes and data are never touched. A production `BLOCKED` is still cleared only by the manual procedure above.
 
 **Recovery evidence (production migrations).** `recovery_point_id` must name an existing set under `/opt/porisrom/backups/sets` with `INTEGRITY_VERIFIED`, a passing `manifest.sha256`, an age of at most 30 hours, and at least one `RESTORE_VERIFIED` set must exist (integrity alone is not recovery evidence). Create the set only through the approved coordinator workflow; this tooling never runs backup capture.
 
@@ -69,12 +105,12 @@ SHA-256 of the LF files in `deploy/server/` at the commit that carries this tabl
 
 | File | SHA-256 |
 |---|---|
-| `porisrom-deploy-entrypoint` | `27caf7fcf0ae4ffb7a79ec5e3704767111fa1d589b793d0bce4f0f04d105612a` |
+| `porisrom-deploy-entrypoint` | `a7d1a2e9f5aa747f83b073c03846102e5fceef9af65296d563cb2480bf4966f4` |
 | `porisrom-smoke.sh` | `9e5ad6b72888d647f433488cae3c1c304859fab6338d9bbc891a77d966bf066c` |
 | `bootstrap-ci-access.sh` | `acc6cd40861ad479ca968d06fe30d61c5f8c6200c2c22e5940bc84103df3356c` |
 | `verify-ci-ssh.sh` | `38482271e54ca7b817866accc16f07a4acfe0cc2e3ae8c4156898395d5bd80bf` |
 
-(Before the Phase 5.3 hardening the entrypoint hash was `02eb5278388f14445980e10252459f311de0917aaafe2b2c5e692b81b29c1719`; the smoke script is unchanged.)
+(Previous entrypoint hashes: `27caf7fcf0ae4ffb7a79ec5e3704767111fa1d589b793d0bce4f0f04d105612a` (release c6327e0, before deterministic secret delivery) and `02eb5278388f14445980e10252459f311de0917aaafe2b2c5e692b81b29c1719` (before Phase 5.3); the smoke script is unchanged.)
 
 ## First staging deployment (bootstrap dependency)
 
@@ -181,7 +217,7 @@ setup_context staging; compose_for "$REL"                              # COMPOSE
 EOS
 ```
 
-Then, interactively and **without putting passwords on a command line**, set the four runtime role passwords in a `sudo docker compose … exec -it postgres sh -lc 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'` session (`\password porisrom_backend_runtime`, `porisrom_admission_runtime`, `porisrom_dispatcher_runtime`, `porisrom_finalizer_runtime`) and put the same values into the matching URLs in `/etc/porisrom/staging.env`; register the **staging** verifier workload identity and its signing key as described in `PRODUCTION-DEPLOYMENT.md` step 5 (staging-only certificate and key; `check_isolation` already refuses shared ones). Do this before the first workflow deployment, which starts the verifier.
+Then, interactively and **without putting passwords on a command line**, set the four runtime role passwords in a `sudo docker compose â€¦ exec -it postgres sh -lc 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'` session (`\password porisrom_backend_runtime`, `porisrom_admission_runtime`, `porisrom_dispatcher_runtime`, `porisrom_finalizer_runtime`) and put the same values into the matching URLs in `/etc/porisrom/staging.env`; register the **staging** verifier workload identity and its signing key as described in `PRODUCTION-DEPLOYMENT.md` step 5 (staging-only certificate and key; `check_isolation` already refuses shared ones). Do this before the first workflow deployment, which starts the verifier.
 
 **5. Adopt staging (VPS, interactive, local only).**
 

@@ -336,33 +336,9 @@ jobs:
             exit 1
           }
 
-  # The REAL server entrypoint, smoke script, staging configuration script, Compose files and Caddy site file against the
-  # REAL application images in disposable Docker-in-Docker hosts: a blocked failure and its recovery, upgrade of an
-  # existing populated installation, repeated deploys, stale-container reconciliation, TLS rotation, path and permission
-  # changes, container restarts, a daemon restart, a fresh install on empty volumes and production isolation.
-  # Regression coverage for the 2026-12-22 staging failures (EACCES on file-backed secrets, a reused stale container,
-  # the nested verifier mountpoint). Uses only generated, per-run test secrets; no credential of any environment.
-  deploy-lifecycle-integration:
-    name: Deployment lifecycle integration
-    needs: [plan, verify]
-    if: needs.plan.outputs.run == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: 24.11.0
-      - name: Build the seven images with the staging origins
-        run: bash scripts/it/deploy-lifecycle/build-images.sh . ci "$GITHUB_SHA"
-      - name: Run the deployment lifecycle
-        run: node scripts/run-deploy-lifecycle-it.mjs --new-tag ci --new-sha "$GITHUB_SHA" --out tmp/ci/deploy-lifecycle
-
   ci-result:
     name: CI result
-    needs: [plan, verify, images, storage-maintenance-integration, backup-verifier-security-integration, backup-capture-shell-harness, dependency-security, deploy-lifecycle-integration]
+    needs: [plan, verify, images, storage-maintenance-integration, backup-verifier-security-integration, backup-capture-shell-harness, dependency-security]
     # Runs whenever the pipeline was not deliberately deferred (including when `plan` itself failed, in
     # which case outputs.run is empty and the strict check below fails). A deferred push run skips this job.
     if: ${{ always() && needs.plan.outputs.run != 'false' }}

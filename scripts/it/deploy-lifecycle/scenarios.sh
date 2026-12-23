@@ -93,7 +93,7 @@ phase_b() {
   make_bundle "$IT/new" "$NEW_SHA" "$((RUN + 1))" "$IT/images.env.new" "$IT/b-new1"
   ep "$IT/b-new1" deploy-while-blocked
   check 'B2 deploy is refused while BLOCKED (exit 75, nothing started)' test "$LAST_RC" = 75
-  printf 'wrong\n' | script -qec "$ENTRY staging recover-blocked" /dev/null >"$L/b2-recover-wrong.log" 2>&1 || true
+  interactive wrong "$ENTRY" staging recover-blocked >"$L/b2-recover-wrong.log" 2>&1 || true
   check 'B2 recover-blocked changes nothing on a wrong confirmation' test -f "$STATE/BLOCKED"
   interactive "$(history_last .release_id)" "$ENTRY" staging recover-blocked >"$L/b2-recover.log" 2>&1 && ok 'B2 recover-blocked clears BLOCKED after proving identity and schema' || { bad 'B2 recover-blocked'; show "$L/b2-recover.log"; }
   check 'B2 recovery recorded in history (cleared, not succeeded)' test "$(history_last .action)/$(history_last .status)" = recover_blocked/cleared
@@ -126,6 +126,10 @@ phase_b() {
   check 'B4 application containers recreated, PostgreSQL kept' sh -c "test $(cid_of verifier) != $before && test $(cid_of postgres) = $pg_cid"
   ep "$IT/b-new1" replay-older
   check 'B4 replay of the older run refused (exit 65)' test "$LAST_RC" = 65
+  if [[ ${SCOPE:-full} == core ]]; then
+    check 'B4 production stand-in untouched (containers, volume, data, env file)' test "$(production_fingerprint)" = "$(cat "$IT/prod.before")"
+    return 0
+  fi
 
   say 'B5 Stale container with a root-only secret mount is reconciled on staging-start'
   stg stop >/dev/null 2>&1
@@ -219,8 +223,9 @@ case ${1:-} in
   prepare) prepare_host; write_production_env; write_staging_operator_env; production_standin; production_fingerprint > "$IT/prod.before"
            if [[ -n ${OLD_TAG:-} ]]; then publish_images "$OLD_TAG" "$IT/images.env.old"; fi; publish_images "$NEW_TAG" "$IT/images.env.new";;
   baseline-and-upgrade) phase_a || true; phase_b; summary;;
+  core) phase_a || true; SCOPE=core phase_b; summary;;          # root cause + recovery + one deploy + one redeploy
   after-reboot) phase_b_after_reboot; summary;;
   ci-upgrade) phase_a_ci || true; phase_b; summary;;
   fresh) phase_c; summary;;
-  *) echo "usage: $0 prepare|baseline-and-upgrade|ci-upgrade|after-reboot|fresh" >&2; exit 64;;
+  *) echo "usage: $0 prepare|core|baseline-and-upgrade|ci-upgrade|after-reboot|fresh" >&2; exit 64;;
 esac
