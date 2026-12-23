@@ -45,11 +45,17 @@ services:
     environment:
       # Selects the fixed staging hostname set (src/lib/site-domains.ts); never derived from a request header.
       PORISROM_SITE_ENV: staging
+      # Server-side calls stay on this project's private network. The public API hostname answers 403 to container
+      # addresses (Caddy operator allowlist). staging.env keeps the public origin, which must match the release manifest;
+      # browsers keep using NEXT_PUBLIC_BACKEND_URL, which is baked into the image.
+      BACKEND_URL: http://backend:4000
     ports: !override ["127.0.0.1:3300:3000"]
     mem_limit: 768m
     cpus: 0.5
   admin:
     restart: "no"
+    environment:
+      BACKEND_URL: http://backend:4000 # same reason as frontend
     ports: !override ["127.0.0.1:3301:3001"]
     mem_limit: 256m
     cpus: 0.25
