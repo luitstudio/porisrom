@@ -6,6 +6,8 @@
 #   sudo configure-staging-env.sh check [--release-dir DIR] read-only validation (completeness, isolation, PKI, Compose)
 #   sudo configure-staging-env.sh db-apply --release-dir DIR  set the four runtime role passwords and register the staging
 #                                                           verifier in the STAGING database (after migrations + provisioner)
+#   sudo configure-staging-env.sh normalize-secret-paths    point the seven *_FILE settings back at the canonical PKI files
+#                                                           (only where the named file is byte-identical to the canonical one)
 #
 # Contract (all enforced below):
 #   * Existing values in /etc/porisrom/staging.env are never changed or removed (the six OAuth/Cloudinary settings, any
@@ -58,6 +60,10 @@ readonly SHARED_OK='AUTH_TRUST_HOST SOCKET_ADAPTER REALTIME_EXPECTED_INSTANCES K
 # pins the staging-only server name and CA. It is therefore the same, non-secret string in both environments. Exempted from
 # the value comparison ONLY for this key and ONLY with exactly this value (enforced in check_env).
 readonly ADMISSION_INTERNAL_ENDPOINT='https://admission:7443/v1/capture-verifications'
+# The seven file settings and their ONLY accepted (canonical, root-only) files below $L_PKI/runtime. The deployment
+# entrypoint delivers container-readable copies itself (porisrom-deploy-entrypoint prepare_secret_delivery), so
+# staging.env never names a copy and the originals are never loosened.
+readonly FILE_KEYS='ADMISSION_TLS_KEY_FILE:admission.key ADMISSION_TLS_CERT_FILE:admission.crt ADMISSION_TLS_CLIENT_CA_FILE:admission-client-ca.crt VERIFIER_TLS_KEY_FILE:verifier-client.key VERIFIER_TLS_CERT_FILE:verifier-client.crt VERIFIER_TLS_CA_FILE:verifier-server-ca.crt VERIFIER_SIGNING_KEY_FILE:verifier-signing.key'
 
 # shellcheck source=/dev/null
 source "$LIB"          # functions only (env_value, check_isolation, compose_for, setup_context); main runs only when executed
@@ -261,6 +267,10 @@ check_env() {
   [[ $(cur ADMISSION_TLS_SERVER_NAME) == "$ADMISSION_NAME" ]] || bad "ADMISSION_TLS_SERVER_NAME is not the staging-only name $ADMISSION_NAME"
   [[ $(cur PORISROM_BACKUP_CANDIDATE_ROOT) == "$L_CAND" ]] || bad "PORISROM_BACKUP_CANDIDATE_ROOT is not $L_CAND"
   [[ $(cur TRUSTED_PROXY) == disabled || -z $(cur TRUSTED_PROXY) ]] || bad 'TRUSTED_PROXY must stay disabled until the staging topology is verified'
+  local fk
+  for fk in $FILE_KEYS; do
+    [[ $(cur "${fk%%:*}") == "$L_PKI/runtime/${fk#*:}" ]] || bad "${fk%%:*} must name the canonical $L_PKI/runtime/${fk#*:} (the deployment delivers container-readable copies itself; run normalize-secret-paths)"
+  done
   # database URLs: right host and database, right role, distinct passwords, owner URL consistent with POSTGRES_*
   local db user pw url role seen=' '
   db=$(cur POSTGRES_DB); user=$(cur POSTGRES_USER); pw=$(cur POSTGRES_PASSWORD)
@@ -402,10 +412,38 @@ cmd_configure() {
   remaining_prerequisites
 }
 
+# ------------------------------------------------------------------ normalize-secret-paths
+
+# Points the seven file settings back at their canonical files when an earlier manual workaround redirected them to
+# copies. A value is rewritten ONLY when the file it names is byte-identical to the canonical file (so no key, certificate
+# or trust anchor can change through this command); anything else stops for review. Idempotent; keeps a backup.
+cmd_normalize_secret_paths() {
+  local fk key file want v target stale=()
+  (($# == 0)) || die 'normalize-secret-paths takes no options' 64
+  [[ -f $S_ENV && ! -L $S_ENV ]] && mode_ok "$S_ENV" 600 || die "$S_ENV must be a regular file owned by $EXPECT_OWNER with mode 600"
+  mkdir -p -- "$(dirname "$S_LOCK")"; exec 9>"$S_LOCK"
+  if command -v flock >/dev/null; then flock -n 9 || die 'the server deployment lock is held: a deployment or staging operation is running' 75; fi
+  [[ ! -e $S_STATE/IN_PROGRESS ]] || die "a staging operation did not finish ($S_STATE/IN_PROGRESS); review it first" 75
+  for fk in $FILE_KEYS; do
+    key=${fk%%:*}; file=${fk#*:}; want="$L_PKI/runtime/$file"; v=$(cur "$key")
+    [[ $v == "$want" ]] && { printf 'kept       %s\n' "$key"; continue; }
+    [[ -f $S_PKI/runtime/$file && ! -L $S_PKI/runtime/$file ]] || die "$key: the canonical $want does not exist; nothing changed"
+    [[ $v == /* && $v != *..* ]] || die "$key does not hold an absolute path; review staging.env by hand; nothing changed"
+    target=$T$v
+    [[ -f $target && ! -L $target ]] && cmp -s -- "$target" "$S_PKI/runtime/$file" \
+      || die "$key names $v, which is not byte-identical to the canonical $want; review by hand (a rotation must replace the canonical file); nothing changed"
+    REPLACE+=("$key"); NEWV[$key]=$want; NEW_ORDER+=("$key"); stale+=("$v")
+    printf 'normalize  %s -> canonical %s (identical content)\n' "$key" "$want"
+  done
+  write_env
+  cmd_check
+  ((${#stale[@]} == 0)) || printf 'no longer referenced (remove after a successful deployment; they are key copies): %s\n' "${stale[*]}"
+}
+
 main() {
-  (($# >= 1)) || die 'usage: configure-staging-env.sh configure [--dry-run] | check [--release-dir DIR] | db-apply --release-dir DIR' 64
+  (($# >= 1)) || die 'usage: configure-staging-env.sh configure [--dry-run] | check [--release-dir DIR] | db-apply --release-dir DIR | normalize-secret-paths' 64
   local c=$1; shift
-  case $c in configure) cmd_configure "$@";; check) cmd_check "$@";; db-apply) cmd_db_apply "$@";; *) die "unknown command '$c'" 64;; esac
+  case $c in configure) cmd_configure "$@";; check) cmd_check "$@";; db-apply) cmd_db_apply "$@";; normalize-secret-paths) cmd_normalize_secret_paths "$@";; *) die "unknown command '$c'" 64;; esac
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi
