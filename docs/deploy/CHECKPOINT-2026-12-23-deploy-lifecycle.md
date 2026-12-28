@@ -26,7 +26,7 @@ Nothing has been pushed, published or deployed. Neither the live VPS nor product
 | File | SHA-256 |
 |---|---|
 | `porisrom-deploy-entrypoint` | `a7d1a2e9f5aa747f83b073c03846102e5fceef9af65296d563cb2480bf4966f4` |
-| `porisrom-smoke.sh` (unchanged) | `d06a21a8bb67b689c63ebdf82931eb02369cba66506584580ef95bb6bd1b734b` |
+| `porisrom-smoke.sh` (unchanged) | `9e5ad6b72888d647f433488cae3c1c304859fab6338d9bbc891a77d966bf066c` |
 | `bootstrap-ci-access.sh` (unchanged) | `acc6cd40861ad479ca968d06fe30d61c5f8c6200c2c22e5940bc84103df3356c` |
 | `verify-ci-ssh.sh` (unchanged) | `38482271e54ca7b817866accc16f07a4acfe0cc2e3ae8c4156898395d5bd80bf` |
 | `configure-staging-env.sh` | `686d1cf06e3ac4214521b05e266e135cb11ed87d6f8b4e5bc605ed11bec544af` |
