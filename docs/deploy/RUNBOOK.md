@@ -106,7 +106,7 @@ SHA-256 of the LF files in `deploy/server/` at the commit that carries this tabl
 | File | SHA-256 |
 |---|---|
 | `porisrom-deploy-entrypoint` | `a7d1a2e9f5aa747f83b073c03846102e5fceef9af65296d563cb2480bf4966f4` |
-| `porisrom-smoke.sh` | `9e5ad6b72888d647f433488cae3c1c304859fab6338d9bbc891a77d966bf066c` |
+| `porisrom-smoke.sh` | `d06a21a8bb67b689c63ebdf82931eb02369cba66506584580ef95bb6bd1b734b` |
 | `bootstrap-ci-access.sh` | `acc6cd40861ad479ca968d06fe30d61c5f8c6200c2c22e5940bc84103df3356c` |
 | `verify-ci-ssh.sh` | `38482271e54ca7b817866accc16f07a4acfe0cc2e3ae8c4156898395d5bd80bf` |
 
