@@ -1,0 +1,25 @@
+# Runs the public production smoke test on its own, against whatever release is live. Manual dispatch only.
+# It sends anonymous GET requests from the runner: no secret, no server access, and it deploys nothing.
+name: Public smoke test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: porisrom-public-smoke
+  cancel-in-progress: false
+
+jobs:
+  smoke:
+    name: Public smoke test (production)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Public smoke test
+        run: deploy/server/porisrom-smoke.sh --env production --mode public

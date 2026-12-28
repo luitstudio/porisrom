@@ -8,14 +8,15 @@
 #
 #   local  loopback ports published by Compose (no TLS, no proxy headers)
 #   edge   the public https hostnames, resolved to 127.0.0.1 so the request still passes through Caddy on this host
-#   public the public https hostnames over the real network
+#   public the public https hostnames over the real network. The production admin site is closed to outside addresses,
+#          so there it must be refused by the edge; its sign-in page and headers are verified by local and edge.
 # Exit status: 0 all checks passed, 1 at least one failed, 2 usage error.
 # pass() and fail() always succeed, so `[[ test ]] && pass || fail` below is a safe if/else.
 # shellcheck disable=SC2015
 set -uo pipefail
 export PATH="/usr/local/bin:/usr/bin:/bin:$PATH"
 
-env_name=''; mode=''; frontend_url=''; backend_url=''; admin_url=''; www_url=''; www_host=''
+env_name=''; mode=''; frontend_url=''; backend_url=''; admin_url=''; www_url=''; www_host=''; admin_access=open
 while (($#)); do
   case "$1" in
     --env) env_name=${2:-}; shift 2;;
@@ -24,10 +25,12 @@ while (($#)); do
     --backend-url) backend_url=${2:-}; shift 2;;
     --admin-url) admin_url=${2:-}; shift 2;;
     --www-url) www_url=${2:-}; shift 2;;
+    --admin-access) admin_access=${2:-}; shift 2;;   # custom mode only: open|denied
     *) echo "usage error: unknown argument '$1'" >&2; exit 2;;
   esac
 done
 
+[[ $admin_access == open || ( $admin_access == denied && $mode == custom ) ]] || { echo 'usage error: --admin-access takes open or denied, in custom mode only' >&2; exit 2; }
 resolve_args=(); host_args=(); root_status='200'; root_location=''
 case "$mode" in
   local|edge|public)
@@ -37,6 +40,7 @@ case "$mode" in
       *) echo 'usage error: --env must be staging or production' >&2; exit 2;;
     esac
     if [[ $env_name == production ]]; then root_status='307'; root_location="https://$fe/dashboard"; fi
+    if [[ $env_name == production && $mode == public ]]; then admin_access=denied; fi
     if [[ $mode == local ]]; then
       # The frontend rejects (421) any Host outside its site allowlist, so loopback page requests carry the real host.
       host_args=(-H "Host: $fe")
@@ -71,6 +75,12 @@ expect_status() { # name url accepted-regex [extra curl args...]
   if [[ $status =~ $accepted ]]; then pass "$name (HTTP $status)"; else fail "$name" "HTTP $status from $url"; fi
 }
 
+hsts_header() { # name  (uses headers of the last fetch)
+  local name=$1 v
+  v=$(header strict-transport-security)
+  if [[ $v =~ max-age=([0-9]+) && ${BASH_REMATCH[1]} -ge 300 ]]; then pass "$name Strict-Transport-Security"; else fail "$name Strict-Transport-Security" "got '${v:-missing}' (set by Caddy)"; fi
+}
+
 security_headers() { # name  (uses headers of the last fetch)
   local name=$1 v
   v=$(header x-content-type-options); [[ ${v,,} == nosniff ]] && pass "$name X-Content-Type-Options" || fail "$name X-Content-Type-Options" "got '${v:-missing}'"
@@ -78,10 +88,17 @@ security_headers() { # name  (uses headers of the last fetch)
   v=$(header referrer-policy); [[ -n $v ]] && pass "$name Referrer-Policy" || fail "$name Referrer-Policy" 'missing'
   v=$(header permissions-policy); [[ -n $v ]] && pass "$name Permissions-Policy" || fail "$name Permissions-Policy" 'missing'
   v=$(header x-powered-by); [[ -z $v ]] && pass "$name X-Powered-By absent" || fail "$name X-Powered-By absent" 'header is present'
-  if [[ $mode == edge || $mode == public ]]; then
-    v=$(header strict-transport-security)
-    if [[ $v =~ max-age=([0-9]+) && ${BASH_REMATCH[1]} -ge 300 ]]; then pass "$name Strict-Transport-Security"; else fail "$name Strict-Transport-Security" "got '${v:-missing}' (set by Caddy)"; fi
-  fi
+  if [[ $mode == edge || $mode == public ]]; then hsts_header "$name"; fi
+}
+
+# The edge itself must refuse: exactly 403, and no Via header, which Caddy adds to every response it proxies. A 403 that
+# came from the admin application would mean that outside requests reach it.
+expect_denied() { # name url
+  local name=$1 url=$2 via
+  fetch "$url"; via=$(header via)
+  if [[ $status != 403 ]]; then fail "$name" "HTTP $status from $url, expected exactly 403"
+  elif [[ -n $via ]]; then fail "$name" "the 403 was proxied from the application (Via: $via), not refused at the edge"
+  else pass "$name (HTTP 403 at the edge)"; fi
 }
 
 # Backend: liveness, readiness (proves database connectivity and realtime) and headers.
@@ -110,8 +127,14 @@ if [[ -n $www_url ]]; then
 fi
 
 # Admin
-expect_status 'admin sign-in page' "$admin_url/login" '^200$'
-security_headers admin
+if [[ $admin_access == denied ]]; then
+  expect_denied 'admin home closed to outside addresses' "$admin_url/"
+  expect_denied 'admin sign-in closed to outside addresses' "$admin_url/login"
+  if [[ $mode == public ]]; then hsts_header admin; fi
+else
+  expect_status 'admin sign-in page' "$admin_url/login" '^200$'
+  security_headers admin
+fi
 
 echo "SMOKE $((checks - failures))/$checks passed"
 ((failures == 0))

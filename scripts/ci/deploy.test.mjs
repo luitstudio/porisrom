@@ -246,6 +246,37 @@ test("smoke test passes on a healthy deployment and fails on every kind of regre
   assert.equal(runSmoke === undefined, false);
 });
 
+test("public production smoke requires the admin site to be refused at the edge", { skip: !hasBash }, async () => {
+  const { spawn } = await import("node:child_process");
+  const run = (args) => new Promise((resolve) => { let out = ""; const c = spawn("bash", [smokeScript, ...args]); c.stdout.on("data", (d) => (out += d)); c.on("close", (code) => resolve({ code, out })); });
+  const site = (req, res) => { res.writeHead(200, goodHeaders); res.end(req.url === "/health/ready" ? '{"status":"ready"}' : '{"status":"ok"}'); };
+  const admin = (status, headers = {}, only) => (req, res) => { const hit = !only || req.url === only; res.writeHead(hit ? status : 403, hit ? headers : {}); res.end(); };
+  const cases = [
+    ["refused at the edge", admin(403), 0],
+    ["admin is public", admin(200, goodHeaders), 1],
+    ["only the sign-in page is public", admin(200, goodHeaders, "/login"), 1],
+    ["redirects to sign-in", admin(307, { location: "/login" }), 1],
+    ["not found", admin(404), 1],
+    ["edge upstream failure", admin(502), 1],
+    ["403 from the application behind the proxy", admin(403, { ...goodHeaders, via: "1.1 Caddy" }), 1],
+  ];
+  await withMockServer(site, async (base) => {
+    for (const [name, handler, code] of cases) await withMockServer(handler, async (adminUrl) => {
+      const r = await run(["--mode", "custom", "--frontend-url", base, "--backend-url", base, "--admin-url", adminUrl, "--admin-access", "denied"]);
+      assert.equal(r.code, code, `${name}: ${r.out}`);
+      if (code) assert.match(r.out, /FAIL admin /, name); else assert.doesNotMatch(r.out, /FAIL/, name);
+    });
+    const r = await run(["--mode", "custom", "--frontend-url", base, "--backend-url", base, "--admin-url", "http://127.0.0.1:1", "--admin-access", "denied"]);
+    assert.equal(r.code, 1, `unreachable is not a refusal: ${r.out}`);
+  });
+  // The policy cannot be switched off for a real environment, and only public production expects a refusal.
+  assert.equal((await run(["--env", "production", "--mode", "public", "--admin-access", "denied"])).code, 2);
+  assert.match(read("deploy/server/porisrom-smoke.sh"), /if \[\[ \$env_name == production && \$mode == public \]\]; then admin_access=denied; fi/);
+  const w = read(".github/workflows/public-smoke.yml");
+  assert.match(w, /run: deploy\/server\/porisrom-smoke\.sh --env production --mode public$/m);
+  assert.doesNotMatch(w, /secrets\.|continue-on-error|\|\| true/);
+});
+
 test("deploy workflow invariants", () => {
   const w = read(".github/workflows/deploy.yml");
   assert.match(w, /^on:\n  workflow_dispatch:/m);

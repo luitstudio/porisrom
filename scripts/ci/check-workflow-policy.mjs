@@ -48,13 +48,15 @@ for (const file of files) {
     if (!/^    environment:[ \t]+\$\{\{ inputs\.environment \}\}[ \t]*$/m.test(text)) fail("the deploy job must run in the environment named by inputs.environment");
     if (/docker\/login-action|packages:\s*(read|write)|ghcr\.io/.test(text)) fail("the deploy workflow must hold no registry credential; the VPS pulls with its own read-only credential");
   }
-  if (["publish-images.yml", "deploy.yml", "staging-signoff.yml"].includes(file)) {
+  if (["publish-images.yml", "deploy.yml", "staging-signoff.yml", "public-smoke.yml"].includes(file)) {
     // Trust boundary: publishing and deployment are manual-dispatch only; no push, PR, schedule or workflow_run triggers.
     const onBlock = text.match(/^on:\n((?:[ \t]+.*\n|\n)*)/m)?.[1] ?? "";
     const triggers = [...onBlock.matchAll(/^  ([a-z_]+):/gm)].map((m) => m[1]);
     if (triggers.length !== 1 || triggers[0] !== "workflow_dispatch") fail(`${file} may only be triggered by workflow_dispatch, found: ${triggers.join(", ") || "none"}`);
     if (/^\s*tags:/m.test(onBlock)) fail(`${file} must not trigger on tag pushes`);
-    if (!/^    environment:[ \t]+(\$\{\{ inputs\.environment \}\}|[A-Za-z0-9._-]+)[ \t]*(#.*)?$/m.test(text)) fail("a job must run in a protected environment (job-level `environment:`)");
+    // public-smoke.yml only sends anonymous GET requests: it needs no secret and therefore no protected environment.
+    if (file === "public-smoke.yml") { if (/secrets\.|^\s*environment:/m.test(text)) fail("the public smoke test must hold no secret and no environment"); }
+    else if (!/^    environment:[ \t]+(\$\{\{ inputs\.environment \}\}|[A-Za-z0-9._-]+)[ \t]*(#.*)?$/m.test(text)) fail("a job must run in a protected environment (job-level `environment:`)");
   }
   if (!/^permissions:/m.test(text)) fail("missing top-level `permissions:`");
   if (!/^concurrency:/m.test(text)) fail("missing top-level `concurrency:`");
